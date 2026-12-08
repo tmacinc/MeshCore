@@ -82,7 +82,10 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 
 ### T-03 · Smart forwarding: hop limit (CMD 201)
 - **What:** lets the app turn forwarding on for a companion radio and cap how many hops a flooded packet may have taken (`flood_max`; 0 = off). Unlike stock client repeat, this works on any frequency.
-- **Where:** `MyMesh.cpp` `allowPacketForward`, `handleCmdFrame` (CMD_SET_MAX_HOPS); `NodePrefs.h` `flood_max` (persisted as `repeat.f_max`).
+- **Where:**
+  - The rules are in [`team_forwarding.h/.cpp`](../examples/companion_radio/team_forwarding.h): `teamDecideForward`, which returns the reason.
+  - The wiring is in `MyMesh.cpp`: `allowPacketForward` ticks the policy timers, calls `teamDecideForward` and logs the reason; `handleCmdFrame` handles CMD_SET_MAX_HOPS.
+  - `NodePrefs.h` holds `flood_max` (persisted as `repeat.f_max`).
 - **Rules:**
   - Stock client repeat (`isRepeatEn()`, set via CMD_SET_RADIO_PARAMS) takes precedence and forwards everything exactly like stock.
   - Otherwise, if `flood_max == 0`, nothing is forwarded.
@@ -90,7 +93,9 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - The filters in T-04 and T-05 then apply.
 - **History:** `8a9ff7fa`, `15890f6c`, `f525da01` (stock-app radio settings), `e1c56caf`.
 - **App dependency:** `ForwardingPolicyService` sends `SET_MAX_HOPS` (maxHops 1–4, or 0) for connected radios with `supportsForwarding`.
-- **Tests:** `test_companion_node_prefs` `TeamCustomFieldsRoundTrip` / `TeamCustomFieldDefaults` (persistence and the default of 0). The decision itself: *planned*.
+- **Tests:**
+  - Persistence and the default of 0: `test_companion_node_prefs` `TeamCustomFieldsRoundTrip` / `TeamCustomFieldDefaults`.
+  - The decision: George `tests/firmware/test/test_team_forwarding`. It covers stock repeat precedence, hard-disabled before off, the flood hop limit (counting hops, not path bytes), and that direct routes are exempt.
 - **Merge watch:** `allowPacketForward` and `filterRecvFloodPacket` signatures; how upstream counts hops (`path_len` encoding).
 
 ### T-04 · Smart forwarding: own-traffic filter and public channel block
@@ -101,10 +106,13 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - ACKs, including multipart ACKs, and traces routed through it.
 
   The public channel is never forwarded.
-- **Where:** `MyMesh.cpp` `isOwnTraffic`, `decryptChannelPacket`, `allowPacketForward`; `begin()` stores `_public_channel_hash` from the built-in Public channel.
-- **History:** `e1c56caf` ("only forwarding for channels the radio has").
+- **Where:**
+  - The rules are in `team_forwarding.cpp`: `teamIsOwnTraffic` and the public-channel check in `teamDecideForward`.
+  - The radio state stays in `MyMesh`, which implements `TeamForwardHost`: `teamDecryptGroup` (via `decryptChannelPacket`), `teamIsContact` and `teamContactPrefixByName`.
+  - `begin()` stores `_public_channel_hash` from the built-in Public channel.
+- **History:** `e1c56caf` ("only forwarding for channels the radio has"). Moved into `team_forwarding.*` with no behaviour change (D-036).
 - **App dependency:** indirect. The team's own channel and contacts keep being relayed; other people's traffic doesn't use up the team's airtime.
-- **Tests:** none yet (*planned*: `isOwnTraffic` per payload type, with real channel keys).
+- **Tests:** `test_team_forwarding`. It covers every payload type with real `mesh::Packet`s and a faked radio, plus the public-channel block for text and data. The channel decryption itself (real keys and MAC) isn't covered natively: the test mocks have no real crypto.
 - **Merge watch:** payload type constants, `MACThenDecrypt`, `ChannelDetails`, `lookupContactByPubKey`, `PATH_HASH_SIZE`.
 
 ### T-05 · Smart forwarding: whitelist (CMD 202)
@@ -112,10 +120,15 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - The list expires 10 minutes after the last update, falling back to hop-limit-only.
   - After 60 minutes without an update, forwarding is hard-disabled until the app sends a new list.
   - An empty list clears the policy.
-- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_SET_FORWARD_LIST), `isInForwardList`, `extractSenderNameFromGroupPayload`, `lookupContactPrefixByName`, `updateForwardListPolicyState` (called from `loop()` and `allowPacketForward`); `MyMesh.h` `FORWARD_LIST_MAX = 20` and its state.
-- **History:** `15890f6c`.
+- **Where:**
+  - The logic is in `team_forwarding.h/.cpp`: `TeamForwardList` (`TEAM_FORWARD_LIST_MAX = 20`), `teamForwardListSet`, `teamForwardListTick` (10 and 60 minute timers), `teamForwardListContains`, `teamSenderNameFromGroupText`, and the whitelist step of `teamDecideForward`.
+  - The wiring is in `MyMesh.cpp`:
+    - `handleCmdFrame` (CMD_SET_FORWARD_LIST: frame checks, then `teamForwardListSet`);
+    - `updateForwardListPolicyState`, which ticks the timers and logs, called from `loop()` and `allowPacketForward`;
+    - `lookupContactPrefixByName`.
+- **History:** `15890f6c`. Moved into `team_forwarding.*` with no behaviour change (D-036).
 - **App dependency:** `BleCommands.buildSetForwardList`. The app's current V1 strategy always sends an **empty** list (V1 doesn't use whitelisting).
-- **Tests:** none yet (*planned*: expiry timings, name→prefix matching, frame validation).
+- **Tests:** `test_team_forwarding`. It covers known senders on and off the list, unresolvable senders let through, channel data not filtered, the empty list, list contents, the expiry and hard-disable timings (including the `millis()` wrap), and sender-name parsing. The CMD 202 frame checks come with extraction 3.
 - **Known issues:** the 10- and 60-minute timers only run while a **non-empty** list is active (`forward_list_updated_at` is 0 otherwise). With the app's current V1 strategy (always an empty list) they never start, so the hard-disable can't happen. Once on, it's only cleared by the next CMD 202.
 - **Merge watch:** `millis()` wrap-around is handled with unsigned arithmetic; keep it that way.
 
@@ -228,7 +241,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 | T-02 capability | *planned* | `ble_responses_test.dart` |
 | T-06 settings frames | *planned* | `ble_commands_test.dart`, `ble_responses_test.dart` |
 | T-07 autonomous beacon | `tests/firmware` `test_team_autonomous` (15, George) | `inband_telemetry_test.dart` (same vectors) |
-| T-03/T-04/T-05 forwarding | *planned* | `forwarding_*_test.dart` (app policy) |
+| T-03/T-04/T-05 forwarding | `tests/firmware` `test_team_forwarding` (22, George) | `forwarding_*_test.dart` (app policy) |
 | T-08, T-09, T-10 | *planned* | n/a |
 
 Run the repo's firmware tests with `pio test -e native -e native_kiss_modem`. In the TEAM workspace,
@@ -259,3 +272,4 @@ every upstream merge:
 |---|---|---|
 | 2026-12-07 | Catalogue created from `stock..dev` (`dev`@`4e3bc757`, base `companion-v1.17.1`) | `docs/team-firmware-changes` |
 | 2026-12-07 | T-07 logic moved into `team_autonomous.*` (no behaviour change) with 15 native tests; corrected the low-battery encoding description | `docs/team-firmware-changes` |
+| 2026-12-07 | T-03/T-04/T-05 logic moved into `team_forwarding.*` (no behaviour change) with 22 native tests | `docs/team-firmware-changes` |

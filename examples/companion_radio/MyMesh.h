@@ -89,7 +89,9 @@ struct AdvertPath {
   uint8_t path[MAX_PATH_SIZE];
 };
 
-class MyMesh : public BaseChatMesh, public DataStoreHost {
+#include "team_forwarding.h"  // TEAM smart forwarding (docs/TEAM.md T-03/T-04/T-05)
+
+class MyMesh : public BaseChatMesh, public DataStoreHost, public TeamForwardHost {
 public:
   MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store, AbstractUITask* ui=NULL);
 
@@ -191,8 +193,6 @@ public:
   bool hasPendingWork() const;
 
 private:
-  static const uint8_t FORWARD_LIST_MAX = 20;
-
   void writeOKFrame();
   void writeErrFrame(uint8_t err_code);
   void writeDisabledFrame();
@@ -211,11 +211,12 @@ private:
   void checkSerialInterface();
   bool isValidClientRepeatFreq(uint32_t f) const;
 
-  bool extractSenderNameFromGroupPayload(const mesh::Packet* packet, char* sender_name, size_t max_len);
   bool lookupContactPrefixByName(const char* sender_name, uint8_t out_pub_key_prefix[6]);
-  bool isInForwardList(const uint8_t* pub_key_prefix) const;
   int decryptChannelPacket(const mesh::Packet* packet, uint8_t* data);
-  bool isOwnTraffic(const mesh::Packet* packet);
+  // TeamForwardHost
+  int teamDecryptGroup(const mesh::Packet* packet, uint8_t* data) override;
+  bool teamIsContact(const uint8_t* key_prefix, int len) override;
+  bool teamContactPrefixByName(const char* name, uint8_t out_prefix[6]) override;
   bool hasValidGpsFix() const;
   void updateForwardListPolicyState();
   bool shouldSendAutonomousUpdate();
@@ -248,10 +249,7 @@ private:
   uint32_t sign_data_len;
   unsigned long dirty_contacts_expiry;
 
-  uint8_t forward_list[FORWARD_LIST_MAX][6];
-  uint8_t forward_list_count;
-  unsigned long forward_list_updated_at;
-  bool forwarding_hard_disabled;
+  TeamForwardList forward_list;  // app whitelist + policy timers (team_forwarding.h)
 
   unsigned long autonomous_last_sent_at;
   double autonomous_last_lat;

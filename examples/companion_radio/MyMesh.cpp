@@ -495,33 +495,6 @@ bool MyMesh::filterRecvFloodPacket(mesh::Packet* packet) {
   return false;
 }
 
-bool MyMesh::extractSenderNameFromGroupPayload(const mesh::Packet* packet, char* sender_name, size_t max_len) {
-  if (!packet || !sender_name || max_len < 2) return false;
-
-  // The sender name is only inside the encrypted body:
-  // [timestamp(4)][txt_type(1)]["SenderName: message"]
-  uint8_t data[MAX_PACKET_PAYLOAD];
-  const int len = decryptChannelPacket(packet, data);
-  if (len <= 5) return false;
-
-  const uint8_t* text_data = &data[5];
-  size_t text_len = len - 5;
-  size_t out_idx = 0;
-
-  for (size_t i = 0; i < text_len && out_idx < max_len - 1; i++) {
-    char c = (char)text_data[i];
-    if (c == '\0') break;
-    if (c == ':') {
-      sender_name[out_idx] = 0;
-      return out_idx > 0;
-    }
-    sender_name[out_idx++] = c;
-  }
-
-  sender_name[out_idx] = 0;
-  return false;
-}
-
 bool MyMesh::lookupContactPrefixByName(const char* sender_name, uint8_t out_pub_key_prefix[6]) {
   if (!sender_name || !sender_name[0] || !out_pub_key_prefix) return false;
 
@@ -530,16 +503,6 @@ bool MyMesh::lookupContactPrefixByName(const char* sender_name, uint8_t out_pub_
   for (int i = 0; i < total; i++) {
     if (getContactByIdx(i, contact) && strcmp(contact.name, sender_name) == 0) {
       memcpy(out_pub_key_prefix, contact.id.pub_key, 6);
-      return true;
-    }
-  }
-  return false;
-}
-
-bool MyMesh::isInForwardList(const uint8_t* pub_key_prefix) const {
-  if (!pub_key_prefix) return false;
-  for (uint8_t i = 0; i < forward_list_count; i++) {
-    if (memcmp(forward_list[i], pub_key_prefix, 6) == 0) {
       return true;
     }
   }
@@ -566,41 +529,17 @@ int MyMesh::decryptChannelPacket(const mesh::Packet* packet, uint8_t* data) {
   return 0;
 }
 
-// Forwarding scope: only relay traffic that belongs to this radio's channels and contacts.
-bool MyMesh::isOwnTraffic(const mesh::Packet* packet) {
-  switch (packet->getPayloadType()) {
-    case PAYLOAD_TYPE_GRP_TXT:
-    case PAYLOAD_TYPE_GRP_DATA: {
-      // channel must be on this radio (hash and MAC both checked)
-      uint8_t data[MAX_PACKET_PAYLOAD];
-      return decryptChannelPacket(packet, data) > 0;
-    }
+// TeamForwardHost: what the forwarding rules (team_forwarding.cpp, docs/TEAM.md T-04/T-05) need from this radio.
+int MyMesh::teamDecryptGroup(const mesh::Packet* packet, uint8_t* data) {
+  return decryptChannelPacket(packet, data);
+}
 
-    case PAYLOAD_TYPE_TXT_MSG:
-    case PAYLOAD_TYPE_REQ:
-    case PAYLOAD_TYPE_RESPONSE:
-    case PAYLOAD_TYPE_PATH:
-      // [dest_hash][src_hash][MAC][encrypted...]: both ends must be contacts on this radio
-      return packet->payload_len >= 2 &&
-             lookupContactByPubKey(&packet->payload[0], PATH_HASH_SIZE) != NULL &&
-             lookupContactByPubKey(&packet->payload[1], PATH_HASH_SIZE) != NULL;
+bool MyMesh::teamIsContact(const uint8_t* key_prefix, int len) {
+  return lookupContactByPubKey(key_prefix, len) != NULL;
+}
 
-    case PAYLOAD_TYPE_ADVERT:
-      // [pub_key][timestamp][signature][app_data]: advertiser must be a contact on this radio
-      return packet->payload_len >= PUB_KEY_SIZE &&
-             lookupContactByPubKey(packet->payload, PUB_KEY_SIZE) != NULL;
-
-    case PAYLOAD_TYPE_ACK:    // carries no identity; needed so DM delivery is confirmed
-    case PAYLOAD_TYPE_TRACE:  // only reaches here when explicitly routed through this radio
-      return true;
-
-    case PAYLOAD_TYPE_MULTIPART:
-      // [remaining:4|type:4][...]: only multipart ACKs (extra ACK copies sent when multi_acks is on)
-      return packet->payload_len > 0 && (packet->payload[0] & 0x0F) == PAYLOAD_TYPE_ACK;
-
-    default:                  // e.g. ANON_REQ (logins to other people's repeaters / rooms)
-      return false;
-  }
+bool MyMesh::teamContactPrefixByName(const char* name, uint8_t out_prefix[6]) {
+  return lookupContactPrefixByName(name, out_prefix);
 }
 
 bool MyMesh::hasValidGpsFix() const {
@@ -610,21 +549,12 @@ bool MyMesh::hasValidGpsFix() const {
 }
 
 void MyMesh::updateForwardListPolicyState() {
-  if (forward_list_updated_at == 0) return;
-
-  const unsigned long now = millis();
-  const unsigned long age = now - forward_list_updated_at;
-
-  // 10 min: list expires (fallback to flood_max behavior)
-  if (age >= 10UL * 60UL * 1000UL && forward_list_count > 0) {
-    forward_list_count = 0;
-    memset(forward_list, 0, sizeof(forward_list));
+  // Timers live in team_forwarding.cpp (docs/TEAM.md T-05).
+  const uint8_t events = teamForwardListTick(forward_list, millis());
+  if (events & TEAM_FWD_LIST_EXPIRED) {
     MESH_DEBUG_PRINTLN("FORWARD: whitelist expired (10m) -> reverting to flood_max behavior");
   }
-
-  // 60 min: disable forwarding entirely until app refreshes policy
-  if (age >= 60UL * 60UL * 1000UL && !forwarding_hard_disabled) {
-    forwarding_hard_disabled = true;
+  if (events & TEAM_FWD_HARD_DISABLED) {
     MESH_DEBUG_PRINTLN("FORWARD: hard-disabled (60m stale policy)");
   }
 }
@@ -730,73 +660,47 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   //  - TEAM smart forwarding: flood_max > 0, set by app via CMD_SET_MAX_HOPS (any frequency).
   //    Filtered to this radio's own traffic, public channel blocked, hop limit applied.
   // Default for a companion is neither (flood_max = 0, repeat off) = no forwarding.
-  if (_prefs.isRepeatEn()) {
-    return true;
+  // The rules live in team_forwarding.cpp (docs/TEAM.md T-03/T-04/T-05).
+  if (!_prefs.isRepeatEn()) {
+    updateForwardListPolicyState();
   }
 
-  updateForwardListPolicyState();
+  const TeamForwardSettings settings = {_prefs.isRepeatEn(), _prefs.flood_max, _public_channel_hash};
+  char blocked_sender[32] = {0};
+  const TeamFwdDecision decision =
+      teamDecideForward(packet, settings, forward_list, *this, blocked_sender, sizeof(blocked_sender));
 
-  if (forwarding_hard_disabled) {
-    MESH_DEBUG_PRINTLN("FORWARD: Blocked - hard disabled by stale whitelist policy");
-    return false;
+  switch (decision) {
+    case TeamFwdDecision::HardDisabled:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked - hard disabled by stale whitelist policy");
+      break;
+    case TeamFwdDecision::Off:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked - forwarding disabled (flood_max=0, repeat off)");
+      break;
+    case TeamFwdDecision::HopLimit:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked - hop limit reached (hops=%d >= flood_max=%d)",
+                         (uint32_t)packet->getPathHashCount(), (uint32_t)_prefs.flood_max);
+      break;
+    case TeamFwdDecision::NotOwnTraffic:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked - not this radio's channels/contacts (type=%d)",
+                         (uint32_t)packet->getPayloadType());
+      break;
+    case TeamFwdDecision::PublicChannel:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked - public channel message (type=%d)", (uint32_t)packet->getPayloadType());
+      break;
+    case TeamFwdDecision::NotInWhitelist:
+      MESH_DEBUG_PRINTLN("FORWARD: Blocked by whitelist (sender=%s)", blocked_sender);
+      break;
+    case TeamFwdDecision::Allowed:
+      MESH_DEBUG_PRINTLN("FORWARD: ALLOWED - type=%d, hops=%d, flood_max=%d",
+                         (uint32_t)packet->getPayloadType(), (uint32_t)packet->getPathHashCount(),
+                         (uint32_t)_prefs.flood_max);
+      break;
+    case TeamFwdDecision::StockRepeat:
+    default:
+      break;
   }
-
-  if (_prefs.flood_max == 0) {
-    MESH_DEBUG_PRINTLN("FORWARD: Blocked - forwarding disabled (flood_max=0, repeat off)");
-    return false;  // Forwarding disabled
-  }
-
-  // Honor hop limit from app (hop count only; path_len also encodes the path hash size)
-  if (packet->isRouteFlood() && packet->getPathHashCount() >= _prefs.flood_max) {
-    MESH_DEBUG_PRINTLN("FORWARD: Blocked - hop limit reached (hops=%d >= flood_max=%d)",
-                       (uint32_t)packet->getPathHashCount(), (uint32_t)_prefs.flood_max);
-    return false;
-  }
-
-  if (!isOwnTraffic(packet)) {
-    MESH_DEBUG_PRINTLN("FORWARD: Blocked - not this radio's channels/contacts (type=%d)",
-                       (uint32_t)packet->getPayloadType());
-    return false;
-  }
-
-  // Block public channel forwarding to prevent spam
-  uint8_t payload_type = packet->getPayloadType();
-  if (payload_type == PAYLOAD_TYPE_GRP_TXT || payload_type == PAYLOAD_TYPE_GRP_DATA) {
-    // For group messages, check if this is the public channel
-    if (packet->payload_len > 0) {
-      uint8_t channel_hash = packet->payload[0];
-      
-      // Compare against stored public channel hash
-      if (channel_hash == _public_channel_hash) {
-        // This is a public channel message - block forwarding
-        MESH_DEBUG_PRINTLN("FORWARD: Blocked - public channel message (type=%d)", (uint32_t)payload_type);
-        return false;
-      }
-    }
-
-    // If whitelist is active, only forward messages from senders in list (when resolvable).
-    if (forward_list_count > 0 && payload_type == PAYLOAD_TYPE_GRP_TXT) {
-      char sender_name[32];
-      uint8_t sender_prefix[6];
-
-      if (extractSenderNameFromGroupPayload(packet, sender_name, sizeof(sender_name)) &&
-          lookupContactPrefixByName(sender_name, sender_prefix)) {
-        if (!isInForwardList(sender_prefix)) {
-          MESH_DEBUG_PRINTLN("FORWARD: Blocked by whitelist (sender=%s)", sender_name);
-          return false;
-        }
-      }
-    }
-  }
-  
-  // Allow forwarding for (see isOwnTraffic):
-  // - Messages on non-public channels this radio holds (GRP_TXT/GRP_DATA)
-  // - DMs, requests, responses and path returns between contacts on this radio
-  // - Adverts from contacts on this radio, ACKs (incl. multipart), and traces routed through this radio
-  MESH_DEBUG_PRINTLN("FORWARD: ALLOWED - type=%d, hops=%d, flood_max=%d",
-                     (uint32_t)payload_type, (uint32_t)packet->getPathHashCount(),
-                     (uint32_t)_prefs.flood_max);
-  return true;
+  return teamForwardAllowed(decision);
 }
 
 void MyMesh::sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis) {
@@ -1190,10 +1094,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
-  memset(forward_list, 0, sizeof(forward_list));
-  forward_list_count = 0;
-  forward_list_updated_at = 0;
-  forwarding_hard_disabled = false;
+  teamForwardListClear(forward_list);
   autonomous_last_sent_at = 0;
   autonomous_last_lat = 0.0;
   autonomous_last_lon = 0.0;
@@ -2382,7 +2283,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_SET_FORWARD_LIST && len >= 2) {
     uint8_t count = cmd_frame[1];
-    if (count > FORWARD_LIST_MAX) {
+    if (count > TEAM_FORWARD_LIST_MAX) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
       return;
     }
@@ -2391,20 +2292,8 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (len < needed) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     } else {
-      for (uint8_t i = 0; i < count; i++) {
-        memcpy(forward_list[i], &cmd_frame[2 + (i * 6)], 6);
-      }
-      for (uint8_t i = count; i < FORWARD_LIST_MAX; i++) {
-        memset(forward_list[i], 0, 6);
-      }
-
-      forward_list_count = count;
-      forwarding_hard_disabled = false;
-
-      // Empty list means: no whitelist policy active; rely only on flood_max logic.
-      forward_list_updated_at = (count > 0) ? millis() : 0;
-
-      MESH_DEBUG_PRINTLN("FORWARD: whitelist updated (%u entries)", (unsigned int)forward_list_count);
+      teamForwardListSet(forward_list, count, &cmd_frame[2], millis());  // docs/TEAM.md T-05
+      MESH_DEBUG_PRINTLN("FORWARD: whitelist updated (%u entries)", (unsigned int)forward_list.count);
       writeOKFrame();
     }
   } else if (cmd_frame[0] == CMD_GET_AUTONOMOUS_SETTINGS) {
