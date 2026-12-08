@@ -7,10 +7,7 @@ unsigned int encode_base64_length(unsigned int input_length);
 
 #include "team_protocol.h"  // TEAM custom CMD/RESP codes (200-254 range)
 #include "team_autonomous.h"  // TEAM autonomous tracker logic (docs/TEAM.md T-07)
-
-// Firmware capability flags - sent in RESP_CODE_SELF_INFO
-#define CAPABILITY_FORWARDING         0x01  // Supports adaptive forwarding control
-#define CAPABILITY_AUTONOMOUS         0x02  // Future: Autonomous tracker firmware
+#include "team_commands.h"    // TEAM protocol frames + capability flags (docs/TEAM.md T-02/T-06)
 
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
@@ -1176,9 +1173,14 @@ void MyMesh::begin(bool has_display) {
   _prefs.tx_power_dbm = constrain(_prefs.tx_power_dbm, -9, MAX_LORA_TX_POWER);
   _prefs.gps_enabled = constrain(_prefs.gps_enabled, 0, 1);  // Ensure boolean 0 or 1
   _prefs.gps_interval = constrain(_prefs.gps_interval, 0, 86400);  // Max 24 hours
-  _prefs.autonomous_enabled = constrain(_prefs.autonomous_enabled, 0, 1);
-  _prefs.autonomous_interval_sec = constrain(_prefs.autonomous_interval_sec, 10, 3600);
-  _prefs.autonomous_min_distance_m = constrain(_prefs.autonomous_min_distance_m, 0, 5000);
+  {  // TEAM autonomous settings: same ranges as CMD_SET_AUTONOMOUS_SETTINGS (docs/TEAM.md T-06)
+    TeamAutonomousSettings s = {_prefs.autonomous_enabled, _prefs.autonomous_channel_hash,
+                                _prefs.autonomous_interval_sec, _prefs.autonomous_min_distance_m};
+    teamClampAutonomousSettings(s);
+    _prefs.autonomous_enabled = s.enabled;
+    _prefs.autonomous_interval_sec = s.interval_sec;
+    _prefs.autonomous_min_distance_m = s.min_distance_m;
+  }
 
 #ifdef BLE_PIN_CODE // 123456 by default
   if (_prefs.ble_pin == 0) {
@@ -1321,11 +1323,8 @@ void MyMesh::handleCmdFrame(size_t len) {
     int tlen = strlen(_prefs.node_name); // revisit: UTF_8 ??
     memcpy(&out_frame[i], _prefs.node_name, tlen);
     i += tlen;
-    out_frame[i++] = 0; // Null terminator for device name
-    
-    // Firmware capability flags - tells app what features this firmware supports
-    out_frame[i++] = CAPABILITY_FORWARDING | CAPABILITY_AUTONOMOUS;
-    
+    i = teamWriteSelfInfoTail(out_frame, i);  // NUL + TEAM capability flags (docs/TEAM.md T-02)
+
     _serial->writeFrame(out_frame, i);
   } else if (cmd_frame[0] == CMD_SEND_TXT_MSG && len >= 14) {
     int i = 1;
@@ -1722,18 +1721,16 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeOKFrame();
     }
   } else if (cmd_frame[0] == CMD_SET_MAX_HOPS) {
-    // Adaptive forwarding: set maximum hop count (flood_max)
-    if (len >= 2) {
-      uint8_t max_hops = cmd_frame[1];
-      if (max_hops <= 127) {  // Valid range 0-127
-        _prefs.flood_max = max_hops;
-        savePrefs();
-        MESH_DEBUG_PRINTLN("OK: CMD_SET_MAX_HOPS: %d", (uint32_t)max_hops);
-        writeOKFrame();
-      } else {
-        MESH_DEBUG_PRINTLN("Error: CMD_SET_MAX_HOPS: invalid value %d", (uint32_t)max_hops);
-        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
-      }
+    // Adaptive forwarding: set maximum hop count (flood_max), docs/TEAM.md T-03
+    uint8_t max_hops = 0;
+    if (teamParseSetMaxHops(cmd_frame, len, &max_hops) == TeamCmdResult::Ok) {
+      _prefs.flood_max = max_hops;
+      savePrefs();
+      MESH_DEBUG_PRINTLN("OK: CMD_SET_MAX_HOPS: %d", (uint32_t)max_hops);
+      writeOKFrame();
+    } else if (len >= 2) {
+      MESH_DEBUG_PRINTLN("Error: CMD_SET_MAX_HOPS: invalid value %d", (uint32_t)cmd_frame[1]);
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     } else {
       MESH_DEBUG_PRINTLN("Error: CMD_SET_MAX_HOPS: insufficient data");
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
@@ -2282,52 +2279,32 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeErrFrame(ERR_CODE_TABLE_FULL);
     }
   } else if (cmd_frame[0] == CMD_SET_FORWARD_LIST && len >= 2) {
-    uint8_t count = cmd_frame[1];
-    if (count > TEAM_FORWARD_LIST_MAX) {
-      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
-      return;
-    }
-
-    const int needed = 2 + (count * 6);
-    if (len < needed) {
+    uint8_t count = 0;
+    const uint8_t* prefixes = NULL;
+    if (teamParseSetForwardList(cmd_frame, len, &count, &prefixes) != TeamCmdResult::Ok) {  // docs/TEAM.md T-05
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     } else {
-      teamForwardListSet(forward_list, count, &cmd_frame[2], millis());  // docs/TEAM.md T-05
+      teamForwardListSet(forward_list, count, prefixes, millis());
       MESH_DEBUG_PRINTLN("FORWARD: whitelist updated (%u entries)", (unsigned int)forward_list.count);
       writeOKFrame();
     }
-  } else if (cmd_frame[0] == CMD_GET_AUTONOMOUS_SETTINGS) {
-    int i = 0;
-    out_frame[i++] = RESP_CODE_AUTONOMOUS_SETTINGS;
-    out_frame[i++] = _prefs.autonomous_enabled;
-    out_frame[i++] = _prefs.autonomous_channel_hash;
-    memcpy(&out_frame[i], &_prefs.autonomous_interval_sec, sizeof(_prefs.autonomous_interval_sec));
-    i += sizeof(_prefs.autonomous_interval_sec);
-    memcpy(&out_frame[i], &_prefs.autonomous_min_distance_m, sizeof(_prefs.autonomous_min_distance_m));
-    i += sizeof(_prefs.autonomous_min_distance_m);
-    _serial->writeFrame(out_frame, i);
-  } else if (cmd_frame[0] == CMD_SET_AUTONOMOUS_SETTINGS && len >= 7) {
-    uint8_t enabled = constrain(cmd_frame[1], 0, 1);
-    uint8_t channel_hash = cmd_frame[2];
-    uint16_t interval_sec = 0;
-    uint16_t min_distance_m = 0;
-    memcpy(&interval_sec, &cmd_frame[3], sizeof(interval_sec));
-    memcpy(&min_distance_m, &cmd_frame[5], sizeof(min_distance_m));
-
-    interval_sec = constrain(interval_sec, 10, 3600);
-    min_distance_m = constrain(min_distance_m, 0, 5000);
-
-    if (enabled && !sensors.hasGpsUnit()) {
+  } else if (cmd_frame[0] == CMD_GET_AUTONOMOUS_SETTINGS) {  // docs/TEAM.md T-06
+    const TeamAutonomousSettings s = {_prefs.autonomous_enabled, _prefs.autonomous_channel_hash,
+                                      _prefs.autonomous_interval_sec, _prefs.autonomous_min_distance_m};
+    _serial->writeFrame(out_frame, teamWriteAutonomousSettings(out_frame, s));
+  } else if (cmd_frame[0] == CMD_SET_AUTONOMOUS_SETTINGS && len >= 7) {  // docs/TEAM.md T-06
+    TeamAutonomousSettings s;
+    if (teamParseSetAutonomousSettings(cmd_frame, len, sensors.hasGpsUnit(), &s) != TeamCmdResult::Ok) {
       MESH_DEBUG_PRINTLN("Error: CMD_SET_AUTONOMOUS_SETTINGS: No GPS unit detected");
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
       return;
     }
 
-    _prefs.autonomous_enabled = enabled;
-    _prefs.autonomous_channel_hash = channel_hash;
-    _prefs.autonomous_interval_sec = interval_sec;
-    _prefs.autonomous_min_distance_m = min_distance_m;
-    if (enabled) _prefs.gps_enabled = 1;  // autonomous mode requires GPS
+    _prefs.autonomous_enabled = s.enabled;
+    _prefs.autonomous_channel_hash = s.channel_hash;
+    _prefs.autonomous_interval_sec = s.interval_sec;
+    _prefs.autonomous_min_distance_m = s.min_distance_m;
+    if (s.enabled) _prefs.gps_enabled = 1;  // autonomous mode requires GPS
 
     savePrefs();
     writeOKFrame();

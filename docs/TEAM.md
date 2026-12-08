@@ -67,16 +67,20 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:** `examples/companion_radio/team_protocol.h`; `MyMesh.h` (`TEAM_VERSION`, `TEAM_FIRMWARE_VERSION`); `MyMesh.cpp` includes `team_protocol.h`.
 - **History:** codes moved into the 200+ range in `3cbda5aa` ("more overhead to avoid conflicts with stock updates"). Build-number bumps in `15884c13`, `540972e5`, `988730af`.
 - **App dependency:** every code in section 2.
-- **Tests:** none yet (*planned:* a check that no TEAM code collides with an upstream `CMD_`/`RESP_CODE_`/`PUSH_CODE_` value).
+- **Tests:** `test_team_commands` `TeamProtocol.CodesTheAppUses` pins the code values. A check that no TEAM code collides with an upstream `CMD_`/`RESP_CODE_`/`PUSH_CODE_` value is still *planned*, as part of the upstream-update procedure.
 - **Known issues:** CMD 200 is defined but unused on both sides. The README states `v1.17.1.5`, while `TEAM_VERSION` is `"6"`.
 - **Merge watch:** upstream adding codes ≥ 200; `FIRMWARE_VERSION` bump (the TEAM suffix restarts relative to it).
 
 ### T-02 · Capability flags in SELF_INFO
 - **What:** at the end of `RESP_CODE_SELF_INFO`, after a NUL terminator for the node name, the radio sends one capability byte. The app uses it to detect TEAM firmware and to show or hide TEAM-only features.
-- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_APP_START); `CAPABILITY_FORWARDING 0x01`, `CAPABILITY_AUTONOMOUS 0x02` at the top of `MyMesh.cpp`.
-- **History:** `aa2d5900` ("firmware type bit").
+- **Where:**
+  - [`team_commands.h/.cpp`](../examples/companion_radio/team_commands.h) holds `CAPABILITY_FORWARDING 0x01`, `CAPABILITY_AUTONOMOUS 0x02`, `teamCapabilityFlags()` and `teamWriteSelfInfoTail()`.
+  - `MyMesh.cpp` `handleCmdFrame` (CMD_APP_START) calls the tail writer after the node name.
+- **History:** `aa2d5900` ("firmware type bit"). Moved into `team_commands.*` with no behaviour change (D-037).
 - **App dependency:** `SelfInfoResponse.capabilities` / `isCustomFirmware` / `supportsForwarding` / `supportsAutonomous`.
-- **Tests:** app side, `George/tests/app/test/ble_responses_test.dart` (pins how the app reads it). Firmware: none (*planned*).
+- **Tests:**
+  - **Firmware:** `test_team_commands` `TeamSelfInfo` (the NUL then `0x03`).
+  - **App side:** `ble_responses_test.dart`.
 - **Known issues:** always reports `0x03`, even on boards without GPS (TEAM workspace bug B-014).
 - **Merge watch:** upstream appending fields to SELF_INFO after the name. That would move the capability byte, and the app would misread it.
 
@@ -85,6 +89,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:**
   - The rules are in [`team_forwarding.h/.cpp`](../examples/companion_radio/team_forwarding.h): `teamDecideForward`, which returns the reason.
   - The wiring is in `MyMesh.cpp`: `allowPacketForward` ticks the policy timers, calls `teamDecideForward` and logs the reason; `handleCmdFrame` handles CMD_SET_MAX_HOPS.
+  - The frame checks for CMD_SET_MAX_HOPS are `teamParseSetMaxHops` in `team_commands.*` (tested in `test_team_commands`).
   - `NodePrefs.h` holds `flood_max` (persisted as `repeat.f_max`).
 - **Rules:**
   - Stock client repeat (`isRepeatEn()`, set via CMD_SET_RADIO_PARAMS) takes precedence and forwards everything exactly like stock.
@@ -123,21 +128,30 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:**
   - The logic is in `team_forwarding.h/.cpp`: `TeamForwardList` (`TEAM_FORWARD_LIST_MAX = 20`), `teamForwardListSet`, `teamForwardListTick` (10 and 60 minute timers), `teamForwardListContains`, `teamSenderNameFromGroupText`, and the whitelist step of `teamDecideForward`.
   - The wiring is in `MyMesh.cpp`:
-    - `handleCmdFrame` (CMD_SET_FORWARD_LIST: frame checks, then `teamForwardListSet`);
+    - `handleCmdFrame` (CMD_SET_FORWARD_LIST: `teamParseSetForwardList` from `team_commands.*`, then `teamForwardListSet`);
     - `updateForwardListPolicyState`, which ticks the timers and logs, called from `loop()` and `allowPacketForward`;
     - `lookupContactPrefixByName`.
 - **History:** `15890f6c`. Moved into `team_forwarding.*` with no behaviour change (D-036).
 - **App dependency:** `BleCommands.buildSetForwardList`. The app's current V1 strategy always sends an **empty** list (V1 doesn't use whitelisting).
-- **Tests:** `test_team_forwarding`. It covers known senders on and off the list, unresolvable senders let through, channel data not filtered, the empty list, list contents, the expiry and hard-disable timings (including the `millis()` wrap), and sender-name parsing. The CMD 202 frame checks come with extraction 3.
+- **Tests:**
+  - `test_team_forwarding` covers known senders on and off the list, unresolvable senders let through, channel data not filtered, the empty list, list contents, the expiry and hard-disable timings (including the `millis()` wrap), and sender-name parsing.
+  - `test_team_commands` covers the CMD 202 frame checks: 0–20 entries, short frames, and more than 20.
 - **Known issues:** the 10- and 60-minute timers only run while a **non-empty** list is active (`forward_list_updated_at` is 0 otherwise). With the app's current V1 strategy (always an empty list) they never start, so the hard-disable can't happen. Once on, it's only cleared by the next CMD 202.
 - **Merge watch:** `millis()` wrap-around is handled with unsigned arithmetic; keep it that way.
 
 ### T-06 · Autonomous mode settings (CMD 203/204)
 - **What:** stores whether the radio runs as a standalone GPS tracker, which channel it beacons on (first byte of the channel hash), the interval (10–3600 s, default 30) and the minimum movement for an early send (0–5000 m, 0 = off). Enabling requires a GPS unit (`sensors.hasGpsUnit()`) and switches GPS on.
-- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD 203/204), constructor defaults, the `constrain` calls in `begin()`; `NodePrefs.h` `autonomous_*` (persisted as `auto.en/chan/int/dist`); `SensorManager.h` `hasGpsUnit()` (EnvironmentSensorManager returns `gps_detected`).
-- **History:** `c266a073`, `71f86c86`, `cfdd48d0`/`d74fefbb` (auto GPS enable).
+- **Where:**
+  - The frame and range logic is in `team_commands.*`: `TeamAutonomousSettings`, `teamParseSetAutonomousSettings` (clamps; refuses enabling without GPS), `teamWriteAutonomousSettings` (RESP 200) and `teamClampAutonomousSettings`, which is also used in `begin()`.
+  - The wiring is in `MyMesh.cpp`: `handleCmdFrame` (CMD 203/204: dispatch, OK/ERR, saving prefs, turning GPS on) and the constructor defaults.
+  - `NodePrefs.h` holds `autonomous_*`, persisted as `auto.en/chan/int/dist`.
+  - `SensorManager.h` has `hasGpsUnit()`; EnvironmentSensorManager returns `gps_detected`.
+- **History:** `c266a073`, `71f86c86`, `cfdd48d0`/`d74fefbb` (auto GPS enable). Moved into `team_commands.*` with no behaviour change (D-037).
 - **App dependency:** `BleCommands.buildGet/SetAutonomousSettings`, `AutonomousSettingsResponse`. The app allows 0–65535 for interval and distance; the firmware clamps silently (TEAM workspace bug B-013).
-- **Tests:** `test_companion_node_prefs` (persistence and defaults); app side, the frame layouts in `ble_commands_test.dart` / `ble_responses_test.dart`. Firmware command handling: *planned*.
+- **Tests:**
+  - **Persistence and defaults:** `test_companion_node_prefs`.
+  - **Command handling:** `test_team_commands`, using the app's exact frame bytes. It covers clamping, the GPS requirement, short frames and the RESP 200 layout.
+  - **App side:** `ble_commands_test.dart` / `ble_responses_test.dart`.
 - **Merge watch:** `NodePrefs::structure()` keys; `ConfigSerializer`. Upstream already moved prefs to `/prefs.json` once, and the TEAM fields reset a single time on that migration (README, *Preferences Storage*).
 
 ### T-07 · Autonomous beacon (`#TEL:`)
@@ -238,8 +252,9 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 | Function | Firmware tests | App-side tests (George workspace) |
 |---|---|---|
 | T-11 persistence | `test_companion_node_prefs` (2 TEAM tests) | n/a |
-| T-02 capability | *planned* | `ble_responses_test.dart` |
-| T-06 settings frames | *planned* | `ble_commands_test.dart`, `ble_responses_test.dart` |
+| T-01 protocol codes | `tests/firmware` `test_team_commands` | `ble_commands_test.dart` |
+| T-02 capability | `tests/firmware` `test_team_commands` | `ble_responses_test.dart` |
+| T-06 settings frames | `tests/firmware` `test_team_commands` (13 in all, George) | `ble_commands_test.dart`, `ble_responses_test.dart` |
 | T-07 autonomous beacon | `tests/firmware` `test_team_autonomous` (15, George) | `inband_telemetry_test.dart` (same vectors) |
 | T-03/T-04/T-05 forwarding | `tests/firmware` `test_team_forwarding` (22, George) | `forwarding_*_test.dart` (app policy) |
 | T-08, T-09, T-10 | *planned* | n/a |
@@ -273,3 +288,4 @@ every upstream merge:
 | 2026-12-07 | Catalogue created from `stock..dev` (`dev`@`4e3bc757`, base `companion-v1.17.1`) | `docs/team-firmware-changes` |
 | 2026-12-07 | T-07 logic moved into `team_autonomous.*` (no behaviour change) with 15 native tests; corrected the low-battery encoding description | `docs/team-firmware-changes` |
 | 2026-12-07 | T-03/T-04/T-05 logic moved into `team_forwarding.*` (no behaviour change) with 22 native tests | `docs/team-firmware-changes` |
+| 2026-12-07 | TEAM command frames (CMD 201–204, RESP 200, capability byte) moved into `team_commands.*` (no behaviour change) with 13 native tests | `docs/team-firmware-changes` |
