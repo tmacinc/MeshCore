@@ -4,9 +4,9 @@
 #include <Mesh.h>
 // Forward declarations from base64.hpp (included by BaseChatMesh.cpp) to avoid duplicate symbol errors
 unsigned int encode_base64_length(unsigned int input_length);
-unsigned int encode_base64(const unsigned char* input, unsigned int input_length, unsigned char* output);
 
 #include "team_protocol.h"  // TEAM custom CMD/RESP codes (200-254 range)
+#include "team_autonomous.h"  // TEAM autonomous tracker logic (docs/TEAM.md T-07)
 
 // Firmware capability flags - sent in RESP_CODE_SELF_INFO
 #define CAPABILITY_FORWARDING         0x01  // Supports adaptive forwarding control
@@ -630,54 +630,41 @@ void MyMesh::updateForwardListPolicyState() {
 }
 
 bool MyMesh::shouldSendAutonomousUpdate() {
-  if (_prefs.autonomous_enabled == 0) {
-    return false;
-  }
-  if (_serial && _serial->isConnected()) {
-    MESH_DEBUG_PRINTLN("AUTO: skip - serial still connected");
-    return false;
-  }
-  if (!hasValidGpsFix()) {
-    LocationProvider* loc = sensors.getLocationProvider();
-    MESH_DEBUG_PRINTLN("AUTO: skip - no GPS fix (gps_enabled=%d, loc=%s, isValid=%s, lat=%.6f, lon=%.6f)",
-                       (int)_prefs.gps_enabled,
-                       loc ? "present" : "null",
-                       (loc && loc->isValid()) ? "true" : "false",
-                       sensors.node_lat, sensors.node_lon);
-    return false;
-  }
+  // Decision logic lives in team_autonomous.cpp (docs/TEAM.md T-07); this gathers the inputs.
+  TeamAutoInputs in;
+  in.enabled = _prefs.autonomous_enabled != 0;
+  in.serial_connected = _serial && _serial->isConnected();
+  in.has_fix = hasValidGpsFix();
+  in.interval_sec = _prefs.autonomous_interval_sec;
+  in.min_distance_m = _prefs.autonomous_min_distance_m;
+  in.now_ms = millis();
+  in.last_sent_at_ms = autonomous_last_sent_at;
+  in.has_last_fix = autonomous_has_last_fix;
+  in.last_lat = autonomous_last_lat;
+  in.last_lon = autonomous_last_lon;
+  in.lat = sensors.node_lat;
+  in.lon = sensors.node_lon;
 
-  unsigned long interval_ms = (unsigned long)_prefs.autonomous_interval_sec * 1000UL;
-  if (interval_ms < 10000UL) interval_ms = 10000UL;
-  const unsigned long now = millis();
-  const bool interval_elapsed = (autonomous_last_sent_at == 0 || (now - autonomous_last_sent_at) >= interval_ms);
-
-  // No distance requirement or no previous fix — use interval only
-  if (_prefs.autonomous_min_distance_m == 0 || !autonomous_has_last_fix) {
-    return interval_elapsed;
+  switch (teamDecideAutonomousSend(in)) {
+    case TeamAutoDecision::SerialConnected:
+      MESH_DEBUG_PRINTLN("AUTO: skip - serial still connected");
+      return false;
+    case TeamAutoDecision::NoFix: {
+      LocationProvider* loc = sensors.getLocationProvider();
+      MESH_DEBUG_PRINTLN("AUTO: skip - no GPS fix (gps_enabled=%d, loc=%s, isValid=%s, lat=%.6f, lon=%.6f)",
+                         (int)_prefs.gps_enabled,
+                         loc ? "present" : "null",
+                         (loc && loc->isValid()) ? "true" : "false",
+                         sensors.node_lat, sensors.node_lon);
+      return false;
+    }
+    case TeamAutoDecision::Send:
+      return true;
+    case TeamAutoDecision::Disabled:
+    case TeamAutoDecision::Wait:
+    default:
+      return false;
   }
-
-  // Calculate distance moved since last send
-  const double dLat = (sensors.node_lat - autonomous_last_lat) * DEG_TO_RAD;
-  const double dLon = (sensors.node_lon - autonomous_last_lon) * DEG_TO_RAD;
-  const double a = sin(dLat / 2.0) * sin(dLat / 2.0)
-                 + cos(autonomous_last_lat * DEG_TO_RAD) * cos(sensors.node_lat * DEG_TO_RAD)
-                 * sin(dLon / 2.0) * sin(dLon / 2.0);
-  const double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
-  const double distance_m = 6371000.0 * c;
-
-  if (distance_m >= _prefs.autonomous_min_distance_m) {
-    // Moved enough — send immediately and reset interval
-    return true;
-  }
-
-  // Hasn't moved enough — send anyway if interval has elapsed (time-based fallback)
-  if (interval_elapsed) {
-    return true;
-  }
-
-  // Neither threshold met — wait silently until one is
-  return false;
 }
 
 void MyMesh::runAutonomousMode() {
@@ -693,33 +680,10 @@ void MyMesh::runAutonomousMode() {
     if (searchChannelsByHash(&_prefs.autonomous_channel_hash, &channel, 1) >= 1) {
       MESH_DEBUG_PRINTLN("AUTO: channel hash=0x%02x found", (unsigned)_prefs.autonomous_channel_hash);
 
-      // --- Build #TEL: payload ---
-      // 11-byte binary: [lat:4B BE][lon:4B BE][compBatt:1B][phoneBatt:1B][fwdStatus:1B]
-      // Base64-encoded to avoid null bytes in C string transport.
-      uint8_t raw[11];
-      int32_t lat_int = (int32_t)(sensors.node_lat * 1e7);
-      int32_t lon_int = (int32_t)(sensors.node_lon * 1e7);
-      raw[0] = (lat_int >> 24) & 0xFF;
-      raw[1] = (lat_int >> 16) & 0xFF;
-      raw[2] = (lat_int >>  8) & 0xFF;
-      raw[3] =  lat_int        & 0xFF;
-      raw[4] = (lon_int >> 24) & 0xFF;
-      raw[5] = (lon_int >> 16) & 0xFF;
-      raw[6] = (lon_int >>  8) & 0xFF;
-      raw[7] =  lon_int        & 0xFF;
-
+      // --- Build #TEL: payload (team_autonomous.cpp, docs/TEAM.md T-07) ---
       uint16_t batt_mv = board.getBattMilliVolts();
-      uint8_t batt_enc = (batt_mv < 2750) ? 1 : (uint8_t)(((batt_mv - 2750) / 6) + 2);
-      if (batt_enc < 2) batt_enc = 2;
-      raw[8]  = batt_enc;  // companion battery (encoded)
-      raw[9]  = 0xFF;      // phone battery: 0xFF = autonomous sentinel (no phone attached)
-      raw[10] = 1;         // fwdStatus: no forwarding needed, path=0 -> ((0<<1)|0)+1 = 1
-
-      unsigned char b64[17]; // encode_base64_length(11)=16 + null
-      encode_base64(raw, 11, b64);
-
       char tel_text[24]; // "#TEL:" (5) + 16 chars b64 + null
-      snprintf(tel_text, sizeof(tel_text), "#TEL:%s", b64);
+      teamBuildAutonomousTel(sensors.node_lat, sensors.node_lon, batt_mv, tel_text, sizeof(tel_text));
 
       if (sendGroupMessage(now_ts, channel, _prefs.node_name, tel_text, strlen(tel_text))) {
         sent = true;

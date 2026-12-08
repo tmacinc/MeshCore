@@ -131,19 +131,23 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **What:** with autonomous mode on, no phone connected and a valid GPS fix, the radio sends a `#TEL:` group message on the configured channel. It sends when the interval has elapsed, or earlier once it has moved at least the minimum distance (haversine).
 - **Payload:** 11 bytes, base64 (padded), after `#TEL:`:
   - lat, then lon, each as int32 big-endian ×1e7;
-  - companion battery `(mV−2750)/6+2` (1 if under 2750 mV);
+  - companion battery `(mV−2750)/6+2`, minimum 2 (under 2750 mV is sent as 2);
   - phone battery `0xFF`, the **autonomous sentinel**;
   - forwarding status `1` (no forwarding needed, path 0).
 
   The sender name is the node name.
-- **Where:** `MyMesh.cpp` `runAutonomousMode`, `shouldSendAutonomousUpdate`, `hasValidGpsFix` (called from `loop()`); base64 forward declarations at the top of `MyMesh.cpp`.
-- **History:** `7e1cc544`, `61751fa9` (channel hash fix), `c1b249b1`/`361b898b` (fix gating).
+- **Where:**
+  - The logic is in [`team_autonomous.h/.cpp`](../examples/companion_radio/team_autonomous.h): `teamEncodeCompanionBattery`, `teamBuildAutonomousTel`, `teamHaversineMeters`, `teamDecideAutonomousSend`. It's pure C++ with no Arduino or clock, and is natively tested.
+  - The wiring is in `MyMesh.cpp`: `shouldSendAutonomousUpdate` gathers the inputs and logs skip reasons; `runAutonomousMode` sends; `hasValidGpsFix`. Both are called from `loop()`.
+- **History:** `7e1cc544`, `61751fa9` (channel hash fix), `c1b249b1`/`361b898b` (fix gating). The logic was moved into `team_autonomous.*` with no behaviour change (D-034).
 - **App dependency:** `TelemetryMessage.parse`. The app treats phone byte `0xFF` as `isAutonomousDevice`. The app also exempts these beacons from its own-radio filter (MeshCore-TEAM `8c00617`, B-001).
-- **Tests:** app side, `inband_telemetry_test.dart` pins how the app reads exactly this layout (fixed vectors). Firmware: none (*planned*: payload builder against the same vectors).
+- **Tests:**
+  - **Firmware:** George `tests/firmware/test/test_team_autonomous`, 15 tests. They cover the payload against the same `#TEL:` vectors the app is pinned to, battery steps and limits, haversine, every send-decision rule, the 10 s floor, and the `millis()` wrap.
+  - **App side:** `inband_telemetry_test.dart`.
 - **Known issues:**
-  - The battery byte wraps above about 4268 mV, because there's no upper clamp (B-003).
+  - The battery byte wraps above 4273 mV, because there's no upper clamp: 4274 mV is sent as 2, 4300 mV as 4 (B-003; pinned as a known bug).
   - An autonomous tracker never advertises and doesn't answer `#CAP:R:`, so teammates who didn't exchange keys while a phone was connected can't add it as a contact (B-001, firmware part, open).
-- **Merge watch:** `sendGroupMessage`, `searchChannelsByHash`, `encode_base64` linkage, `board.getBattMilliVolts()`.
+- **Merge watch:** `sendGroupMessage`, `searchChannelsByHash`, `encode_base64` linkage (base64.hpp is compiled once, by `BaseChatMesh.cpp`; `team_autonomous.cpp` only declares it), `board.getBattMilliVolts()`.
 
 ### T-08 · Autonomous mode drops incoming messages
 - **What:** in autonomous mode the radio doesn't queue received direct or channel messages for an app, since there's no phone. Forwarding and ACKs happen before this point and are unaffected.
@@ -223,12 +227,16 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 | T-11 persistence | `test_companion_node_prefs` (2 TEAM tests) | n/a |
 | T-02 capability | *planned* | `ble_responses_test.dart` |
 | T-06 settings frames | *planned* | `ble_commands_test.dart`, `ble_responses_test.dart` |
-| T-07 `#TEL:` payload | *planned* | `inband_telemetry_test.dart` (fixed vectors) |
+| T-07 autonomous beacon | `tests/firmware` `test_team_autonomous` (15, George) | `inband_telemetry_test.dart` (same vectors) |
 | T-03/T-04/T-05 forwarding | *planned* | `forwarding_*_test.dart` (app policy) |
 | T-08, T-09, T-10 | *planned* | n/a |
 
-Run the firmware tests with `pio test -e native -e native_kiss_modem` (or `python scripts/test.py MeshCore` in the
-TEAM workspace).
+Run the repo's firmware tests with `pio test -e native -e native_kiss_modem`. In the TEAM workspace,
+`python scripts/test.py MeshCore` runs those plus the TEAM tests in `tests/firmware`, which compile this
+repo's `examples/companion_radio/team_*.cpp`.
+
+Build check used for TEAM changes (one per platform): `Xiao_nrf52_gps_fix_companion_radio_ble`,
+`Heltec_t114_companion_radio_ble`, `Tbeam_SX1276_companion_radio_ble`.
 
 ---
 
@@ -250,3 +258,4 @@ every upstream merge:
 | Date | Change | Commit / branch |
 |---|---|---|
 | 2026-12-07 | Catalogue created from `stock..dev` (`dev`@`4e3bc757`, base `companion-v1.17.1`) | `docs/team-firmware-changes` |
+| 2026-12-07 | T-07 logic moved into `team_autonomous.*` (no behaviour change) with 15 native tests; corrected the low-battery encoding description | `docs/team-firmware-changes` |
