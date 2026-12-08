@@ -29,9 +29,17 @@ class genericBuzzer
         bool isQuiet();  // get buzzer state on/off
 
     private:
-        // gemini's picks:
+        // gemini's picks (variants may override via BUZZER_STARTUP_SONG / BUZZER_SHUTDOWN_SONG):
+#ifdef BUZZER_STARTUP_SONG
+        const char *startup_song = BUZZER_STARTUP_SONG;
+#else
         const char *startup_song = "Startup:d=4,o=5,b=160:16c6,16e6,8g6";
+#endif
+#ifdef BUZZER_SHUTDOWN_SONG
+        const char *shutdown_song = BUZZER_SHUTDOWN_SONG;
+#else
         const char *shutdown_song = "Shutdown:d=4,o=5,b=100:8g5,16e5,16c5";
+#endif
 
         bool _is_quiet = true;
 };

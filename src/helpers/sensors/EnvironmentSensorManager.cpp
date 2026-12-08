@@ -634,7 +634,9 @@ bool EnvironmentSensorManager::begin() {
 
   // Scan the I2C bus before touching any sensor library.
   bool detected[128] = {};
+#ifndef NO_I2C_BUS   // boards with no I2C bus never start Wire; probing it would hang
   scanI2CBus(TELEM_WIRE, detected);
+#endif
 
   // Walk the sensor table and initialize only detected devices.
   _active_sensor_count = 0;

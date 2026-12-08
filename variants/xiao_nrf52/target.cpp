@@ -29,7 +29,9 @@ AutoDiscoverRTCClock rtc_clock(fallback_clock);
 #endif
 
 bool radio_init() {
-  rtc_clock.begin(Wire);
+#ifndef NO_I2C_BUS
+  rtc_clock.begin(Wire);   // probe for an I2C RTC; falls back to the volatile clock
+#endif
 
   return radio.std_init(&SPI);
 }

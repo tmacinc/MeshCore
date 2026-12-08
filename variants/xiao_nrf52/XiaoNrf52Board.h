@@ -50,7 +50,13 @@ public:
     nrf_gpio_cfg_sense_input(digitalPinToInterrupt(g_ADigitalPinMap[PIN_USER_BTN]), NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
 #endif
 
+#if defined(XIAO_HOLD_TO_WAKE_MS) && defined(NRF52_POWER_MANAGEMENT)
+    // record this as a user hibernation so the next button wake requires a hold
+    shutdownPeripherals();
+    enterSystemOff(SHUTDOWN_REASON_USER);
+#else
     NRF52Board::powerOff();
+#endif
   }
 };
 

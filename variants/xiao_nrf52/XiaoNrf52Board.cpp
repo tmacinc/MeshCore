@@ -44,11 +44,13 @@ void XiaoNrf52Board::begin() {
   pinMode(PIN_USER_BTN, INPUT_PULLUP);
 #endif
 
+#ifndef NO_I2C_BUS
 #if defined(PIN_WIRE_SDA) && defined(PIN_WIRE_SCL)
   Wire.setPins(PIN_WIRE_SDA, PIN_WIRE_SCL);
 #endif
 
   Wire.begin();
+#endif
 
 #ifdef P_LORA_TX_LED
   pinMode(P_LORA_TX_LED, OUTPUT);
@@ -57,7 +59,28 @@ void XiaoNrf52Board::begin() {
 
 #ifdef NRF52_POWER_MANAGEMENT
   // Boot voltage protection check (may not return if voltage too low)
-  checkBootVoltage(&power_config);
+  checkBootVoltage(&power_config);   // also captures reset/shutdown reasons
+#endif
+
+#if defined(XIAO_HOLD_TO_WAKE_MS) && defined(PIN_USER_BTN) && defined(NRF52_POWER_MANAGEMENT)
+  // Woken from a user hibernation by the button: require a deliberate hold,
+  // otherwise (e.g. a knock in a pocket) go straight back to sleep.
+  if (shutdown_reason == SHUTDOWN_REASON_USER && (reset_reason & POWER_RESETREAS_OFF_Msk)) {
+    uint32_t released_at = 0;
+    while (millis() < XIAO_HOLD_TO_WAKE_MS) {
+      if (digitalRead(PIN_USER_BTN) != USER_BTN_PRESSED) {
+        if (released_at == 0) {
+          released_at = millis() | 1;
+        } else if (millis() - released_at > 50) {   // released (debounced) before the hold time
+          powerOff();   // back to hibernation; does not return
+        }
+      } else {
+        released_at = 0;
+      }
+      delay(5);
+    }
+    // held long enough: carry on booting; the UI plays the power-up tone
+  }
 #endif
 
   delay(10);  // Give sx1262 some time to power up
