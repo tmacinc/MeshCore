@@ -1,0 +1,252 @@
+# MeshCore Team Edition: what TEAM changes, and why
+
+This is the **maintenance catalogue** for the Team Edition firmware. It lists every change TEAM makes on top of
+upstream MeshCore, what each one does, what the MeshCore TEAM app relies on, how it is tested, and its known
+issues. For the user-facing feature overview, see the *Team Edition* section of the [README](../README.md).
+
+**Rule:** any TEAM fix, feature or upstream update that touches a function below updates its entry (and the
+change log at the end) in the same branch. A function missing from this file is at risk of being lost in the
+next upstream merge.
+
+---
+
+## 1. Baseline
+
+| | |
+|---|---|
+| Upstream | [meshcore-dev/MeshCore](https://github.com/meshcore-dev/MeshCore) |
+| TEAM is based on | upstream release **`companion-v1.17.1`**, commit `d9296435` (2026-08-14) |
+| `stock` branch | points exactly at that upstream commit, and only moves when TEAM takes a new upstream release |
+| `dev` / `main` | TEAM integration / TEAM releases |
+| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.17.1.6` |
+
+Everything TEAM adds is exactly:
+
+```bash
+git diff stock..dev          # all TEAM changes
+git log --no-merges stock..dev
+```
+
+As of this catalogue (`dev`@`4e3bc757`): 28 files changed, about 1,040 lines added. Most of it is in
+`examples/companion_radio/`, then board variants, then a few small `src/helpers` hooks.
+
+---
+
+## 2. TEAM protocol (what the app relies on)
+
+The app ([MeshCore-TEAM](https://github.com/tmacinc/MeshCore-TEAM)) depends on these exact bytes. Changing
+any of them breaks deployed apps. The stock companion protocol is in [companion_protocol.md](companion_protocol.md).
+
+All TEAM codes live in [`team_protocol.h`](../examples/companion_radio/team_protocol.h) and use the **200–254**
+range, so they never collide with upstream codes (upstream currently uses up to CMD 65 / RESP 28 / PUSH 0x90).
+Check this on every upstream update (section 5).
+
+| Code | Name | Frame (app → radio unless noted) | Reply |
+|---|---|---|---|
+| CMD 200 | `CMD_GET_RADIO_SETTINGS` | reserved: **not handled** by the firmware, not sent by the app | ERR unsupported |
+| CMD 201 | `CMD_SET_MAX_HOPS` | `[201][max_hops 0–127]` | OK, or ERR 6 (illegal arg) if > 127 or missing |
+| CMD 202 | `CMD_SET_FORWARD_LIST` | `[202][count ≤ 20][6-byte key prefix × count]` | OK, or ERR 6 |
+| CMD 203 | `CMD_GET_AUTONOMOUS_SETTINGS` | `[203]` | RESP 200 |
+| CMD 204 | `CMD_SET_AUTONOMOUS_SETTINGS` | `[204][enabled][channel hash][interval s u16 LE][min distance m u16 LE]` (≥ 7 bytes) | OK, or ERR 6 if enabling without a GPS unit |
+| RESP 200 | `RESP_CODE_AUTONOMOUS_SETTINGS` | radio → app: `[200][enabled][channel hash][interval u16 LE][min distance u16 LE]` | |
+| SELF_INFO tail | capability byte | radio → app: after the node name, a NUL then **`0x03`** (`0x01` forwarding \| `0x02` autonomous). Stock firmware sends no byte here, which the app reads as stock. | |
+| `#TEL:` | autonomous beacon | channel text, see T-07 | |
+
+---
+
+## 3. Function catalogue
+
+Each entry: **what** · **where** · **history** · **app dependency** · **tests** · **known issues** · **merge watch**
+(what to check after an upstream merge).
+
+Tests marked *planned* will be added as the logic moves into small `team_*` files tested natively
+(decision D-031 in the TEAM workspace).
+
+### T-01 · Protocol constants and firmware version
+- **What:** keeps all TEAM command and response codes in one header outside `MyMesh.cpp`, and adds a TEAM build number to the firmware version shown to users and to the app.
+- **Where:** `examples/companion_radio/team_protocol.h`; `MyMesh.h` (`TEAM_VERSION`, `TEAM_FIRMWARE_VERSION`); `MyMesh.cpp` includes `team_protocol.h`.
+- **History:** codes moved into the 200+ range in `3cbda5aa` ("more overhead to avoid conflicts with stock updates"). Build-number bumps in `15884c13`, `540972e5`, `988730af`.
+- **App dependency:** every code in section 2.
+- **Tests:** none yet (*planned:* a check that no TEAM code collides with an upstream `CMD_`/`RESP_CODE_`/`PUSH_CODE_` value).
+- **Known issues:** CMD 200 is defined but unused on both sides. The README states `v1.17.1.5`, while `TEAM_VERSION` is `"6"`.
+- **Merge watch:** upstream adding codes ≥ 200; `FIRMWARE_VERSION` bump (the TEAM suffix restarts relative to it).
+
+### T-02 · Capability flags in SELF_INFO
+- **What:** at the end of `RESP_CODE_SELF_INFO`, after a NUL terminator for the node name, the radio sends one capability byte. The app uses it to detect TEAM firmware and to show or hide TEAM-only features.
+- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_APP_START); `CAPABILITY_FORWARDING 0x01`, `CAPABILITY_AUTONOMOUS 0x02` at the top of `MyMesh.cpp`.
+- **History:** `aa2d5900` ("firmware type bit").
+- **App dependency:** `SelfInfoResponse.capabilities` / `isCustomFirmware` / `supportsForwarding` / `supportsAutonomous`.
+- **Tests:** app side, `George/tests/app/test/ble_responses_test.dart` (pins how the app reads it). Firmware: none (*planned*).
+- **Known issues:** always reports `0x03`, even on boards without GPS (TEAM workspace bug B-014).
+- **Merge watch:** upstream appending fields to SELF_INFO after the name. That would move the capability byte, and the app would misread it.
+
+### T-03 · Smart forwarding: hop limit (CMD 201)
+- **What:** lets the app turn forwarding on for a companion radio and cap how many hops a flooded packet may have taken (`flood_max`; 0 = off). Unlike stock client repeat, this works on any frequency.
+- **Where:** `MyMesh.cpp` `allowPacketForward`, `handleCmdFrame` (CMD_SET_MAX_HOPS); `NodePrefs.h` `flood_max` (persisted as `repeat.f_max`).
+- **Rules:**
+  - Stock client repeat (`isRepeatEn()`, set via CMD_SET_RADIO_PARAMS) takes precedence and forwards everything exactly like stock.
+  - Otherwise, if `flood_max == 0`, nothing is forwarded.
+  - A flood packet whose hop count (`getPathHashCount()`) has reached `flood_max` is not forwarded.
+  - The filters in T-04 and T-05 then apply.
+- **History:** `8a9ff7fa`, `15890f6c`, `f525da01` (stock-app radio settings), `e1c56caf`.
+- **App dependency:** `ForwardingPolicyService` sends `SET_MAX_HOPS` (maxHops 1–4, or 0) for connected radios with `supportsForwarding`.
+- **Tests:** `test_companion_node_prefs` `TeamCustomFieldsRoundTrip` / `TeamCustomFieldDefaults` (persistence and the default of 0). The decision itself: *planned*.
+- **Merge watch:** `allowPacketForward` and `filterRecvFloodPacket` signatures; how upstream counts hops (`path_len` encoding).
+
+### T-04 · Smart forwarding: own-traffic filter and public channel block
+- **What:** under smart forwarding, only this radio's own traffic is relayed:
+  - messages on channels the radio holds (channel hash **and** MAC verified with the channel key);
+  - DMs, requests, responses and path returns between two contacts on the radio;
+  - adverts from contacts on the radio;
+  - ACKs, including multipart ACKs, and traces routed through it.
+
+  The public channel is never forwarded.
+- **Where:** `MyMesh.cpp` `isOwnTraffic`, `decryptChannelPacket`, `allowPacketForward`; `begin()` stores `_public_channel_hash` from the built-in Public channel.
+- **History:** `e1c56caf` ("only forwarding for channels the radio has").
+- **App dependency:** indirect. The team's own channel and contacts keep being relayed; other people's traffic doesn't use up the team's airtime.
+- **Tests:** none yet (*planned*: `isOwnTraffic` per payload type, with real channel keys).
+- **Merge watch:** payload type constants, `MACThenDecrypt`, `ChannelDetails`, `lookupContactByPubKey`, `PATH_HASH_SIZE`.
+
+### T-05 · Smart forwarding: whitelist (CMD 202)
+- **What:** the app can push up to 20 six-byte contact key prefixes. While the list is active, channel text messages are only forwarded if the sender (matched by the name inside the decrypted message, looked up among contacts) is on the list. Unknown sender names are still forwarded.
+  - The list expires 10 minutes after the last update, falling back to hop-limit-only.
+  - After 60 minutes without an update, forwarding is hard-disabled until the app sends a new list.
+  - An empty list clears the policy.
+- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_SET_FORWARD_LIST), `isInForwardList`, `extractSenderNameFromGroupPayload`, `lookupContactPrefixByName`, `updateForwardListPolicyState` (called from `loop()` and `allowPacketForward`); `MyMesh.h` `FORWARD_LIST_MAX = 20` and its state.
+- **History:** `15890f6c`.
+- **App dependency:** `BleCommands.buildSetForwardList`. The app's current V1 strategy always sends an **empty** list (V1 doesn't use whitelisting).
+- **Tests:** none yet (*planned*: expiry timings, name→prefix matching, frame validation).
+- **Known issues:** the 10- and 60-minute timers only run while a **non-empty** list is active (`forward_list_updated_at` is 0 otherwise). With the app's current V1 strategy (always an empty list) they never start, so the hard-disable can't happen. Once on, it's only cleared by the next CMD 202.
+- **Merge watch:** `millis()` wrap-around is handled with unsigned arithmetic; keep it that way.
+
+### T-06 · Autonomous mode settings (CMD 203/204)
+- **What:** stores whether the radio runs as a standalone GPS tracker, which channel it beacons on (first byte of the channel hash), the interval (10–3600 s, default 30) and the minimum movement for an early send (0–5000 m, 0 = off). Enabling requires a GPS unit (`sensors.hasGpsUnit()`) and switches GPS on.
+- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD 203/204), constructor defaults, the `constrain` calls in `begin()`; `NodePrefs.h` `autonomous_*` (persisted as `auto.en/chan/int/dist`); `SensorManager.h` `hasGpsUnit()` (EnvironmentSensorManager returns `gps_detected`).
+- **History:** `c266a073`, `71f86c86`, `cfdd48d0`/`d74fefbb` (auto GPS enable).
+- **App dependency:** `BleCommands.buildGet/SetAutonomousSettings`, `AutonomousSettingsResponse`. The app allows 0–65535 for interval and distance; the firmware clamps silently (TEAM workspace bug B-013).
+- **Tests:** `test_companion_node_prefs` (persistence and defaults); app side, the frame layouts in `ble_commands_test.dart` / `ble_responses_test.dart`. Firmware command handling: *planned*.
+- **Merge watch:** `NodePrefs::structure()` keys; `ConfigSerializer`. Upstream already moved prefs to `/prefs.json` once, and the TEAM fields reset a single time on that migration (README, *Preferences Storage*).
+
+### T-07 · Autonomous beacon (`#TEL:`)
+- **What:** with autonomous mode on, no phone connected and a valid GPS fix, the radio sends a `#TEL:` group message on the configured channel. It sends when the interval has elapsed, or earlier once it has moved at least the minimum distance (haversine).
+- **Payload:** 11 bytes, base64 (padded), after `#TEL:`:
+  - lat, then lon, each as int32 big-endian ×1e7;
+  - companion battery `(mV−2750)/6+2` (1 if under 2750 mV);
+  - phone battery `0xFF`, the **autonomous sentinel**;
+  - forwarding status `1` (no forwarding needed, path 0).
+
+  The sender name is the node name.
+- **Where:** `MyMesh.cpp` `runAutonomousMode`, `shouldSendAutonomousUpdate`, `hasValidGpsFix` (called from `loop()`); base64 forward declarations at the top of `MyMesh.cpp`.
+- **History:** `7e1cc544`, `61751fa9` (channel hash fix), `c1b249b1`/`361b898b` (fix gating).
+- **App dependency:** `TelemetryMessage.parse`. The app treats phone byte `0xFF` as `isAutonomousDevice`. The app also exempts these beacons from its own-radio filter (MeshCore-TEAM `8c00617`, B-001).
+- **Tests:** app side, `inband_telemetry_test.dart` pins how the app reads exactly this layout (fixed vectors). Firmware: none (*planned*: payload builder against the same vectors).
+- **Known issues:**
+  - The battery byte wraps above about 4268 mV, because there's no upper clamp (B-003).
+  - An autonomous tracker never advertises and doesn't answer `#CAP:R:`, so teammates who didn't exchange keys while a phone was connected can't add it as a contact (B-001, firmware part, open).
+- **Merge watch:** `sendGroupMessage`, `searchChannelsByHash`, `encode_base64` linkage, `board.getBattMilliVolts()`.
+
+### T-08 · Autonomous mode drops incoming messages
+- **What:** in autonomous mode the radio doesn't queue received direct or channel messages for an app, since there's no phone. Forwarding and ACKs happen before this point and are unaffected.
+- **Where:** `MyMesh.cpp` start of `queueMessage` and `onChannelMessageRecv`.
+- **History:** `71f86c86`.
+- **App dependency:** after re-connecting to a tracker, no backlog of messages arrives.
+- **Tests:** none yet (*planned*).
+- **Known issues:** because channel messages are dropped before any parsing, the radio can't react to a `#CAP:R:` request (relevant to the B-001 firmware fix).
+- **Merge watch:** both callbacks' signatures and their position relative to ACK handling.
+
+### T-09 · GPS fix tracking
+- **What:**
+  - `gps_has_fix` follows whether the GPS currently has a valid location: set in `loop()`, cleared when there's no fix or when GPS stops.
+  - The fix is reported to the app as a telemetry switch next to the GPS position.
+  - `start_gps()` returns early if GPS is already running, so connecting a phone doesn't reset an existing fix.
+  - `MyMesh::hasValidGpsFix()` gates the autonomous beacon.
+- **Where:** `src/helpers/sensors/EnvironmentSensorManager.h/.cpp` (`gps_has_fix`, `start_gps`, `stop_gps`, `loop`, `querySensors`), `MyMesh.cpp` `hasValidGpsFix`.
+- **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect).
+- **App dependency:** the app falls back to phone GPS when the companion reports no fix. Firmware `v1.17.1.6` or later is needed for that (MeshCore-TEAM release notes).
+- **Tests:** none yet (*planned*).
+- **Merge watch:** **high.** This was already lost once in a merge. Check all of: the `gps_has_fix` assignments in **both** `#if` branches of `loop()`, `stop_gps`, the `start_gps` guard, and the `addSwitch` in `querySensors`.
+
+### T-10 · Name change triggers a hard reset
+- **What:** when CMD_SET_ADVERT_NAME actually changes the name, the radio saves and hard-resets so the new BLE advertising name takes effect. On ESP32 it does a 1 ms deep sleep; other boards fall back to `reboot()`.
+- **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_SET_ADVERT_NAME); `src/MeshCore.h` `MainBoard::hardReset()` (default calls `reboot()`); `src/helpers/ESP32Board.h` override.
+- **History:** early TEAM work (2026-01/02).
+- **App dependency:** the app renames with CMD_SET_ADVERT_NAME, waits 500 ms, then sends CMD_REBOOT itself (`ConnectionViewModel.confirmIdentityName`). The radio has usually already reset by then (it resets 100 ms after saving), so the app's reboot is a fallback.
+- **Tests:** none yet (*planned*: name-changed vs unchanged decision).
+- **Merge watch:** `MainBoard` virtuals in `src/MeshCore.h`; upstream changes to CMD_SET_ADVERT_NAME.
+
+### T-11 · Persistence of TEAM settings
+- **What:** `flood_max` and the autonomous settings are registered in `NodePrefs::structure()` so they survive reboots (`repeat.f_max`, `auto.{en,chan,int,dist}`). `RepeatPrefs` and the new `AutonomousPrefs` get a parent pointer to reach those fields.
+- **Where:** `examples/companion_radio/NodePrefs.h`.
+- **History:** carried through upstream's move to `/prefs.json`.
+- **Tests:** **yes**: `test/test_companion_node_prefs` `TeamCustomFieldsRoundTrip`, `TeamCustomFieldDefaults` (pass on `dev`@`4e3bc757`).
+- **Merge watch:** upstream editing `NodePrefs.h`, especially un-commenting its own `f_max`.
+
+### T-12 · On-device UI
+- **What:**
+  - The splash screen shows "MeshCore" / "Team Edition" / TEAM version / build date instead of the logo and website.
+  - In autonomous mode, the home screen shows "AUTONOMOUS" (plus the BLE PIN when unpaired, so it can still be paired to switch the mode off), and message previews and haptics are suppressed.
+- **Where:** `examples/companion_radio/ui-new/UITask.cpp`, `ui-orig/UITask.cpp`.
+- **History:** `d2fb717a`.
+- **Tests:** none (display code; checked on device).
+- **Merge watch:** upstream UI refactors (both UI variants).
+
+### T-13 · Board and build changes
+| Change | Where | Why |
+|---|---|---|
+| **SEEED XIAO nRF52 GPS tracker** (`Xiao_nrf52_gps_fix` + companion BLE/USB + repeater envs): L76K GPS on D6/D7 with enable on D0, no I²C bus (`NO_I2C_BUS`), user button 30, buzzer 31, hold-to-wake 2 s, custom power tones | `variants/xiao_nrf52/*` | TEAM tracker hardware (`9b55f024`, `c3915c31`) |
+| `NO_I2C_BUS` skips the I²C scan / RTC probe (probing a missing bus hangs) | `EnvironmentSensorManager.cpp`, `xiao_nrf52/XiaoNrf52Board.cpp`, `target.cpp` | same |
+| `BUTTON_LONG_PRESS_TIME_MS` and buzzer start/stop songs overridable per variant | `ui-orig/Button.h`, `src/helpers/ui/buzzer.h` | same |
+| Station G2 / G3 use the 16 MB partition table | `variants/station_g2`, `station_g3_esp32` | Team Edition no longer fits the default 1.25 MB app slot (`d9a993e6`) |
+| `ststm32@19.7.1` pinned; `api/itoa.h` included when present | `platformio.ini`, `src/helpers/TxtDataHelpers.cpp` | wio-e5-mini build fix (`a83afdf2`) |
+| Heltec T114 `*_companion_radio_ble_debug` env; T-Beam SX1276 `*_ble_debug` env | variant `platformio.ini` | debug builds (`07329414`, `f525da01`, `61751fa9`) |
+
+- **Known issues (noticed, not changed):**
+  - `heltec_t114/platformio.ini` turns `MESH_DEBUG=1` on in its regular (non-debug) environments.
+  - That file also removes upstream's `Heltec_t114_kiss_modem` environment.
+- **Tests:** build checks of the TEAM environments (*planned*, part of the upstream-update procedure).
+- **Merge watch:** variant `platformio.ini` files are the most frequent conflict.
+
+### T-14 · Repository housekeeping
+- **What and where:**
+  - `README.md` *Team Edition* section (user-facing overview).
+  - `RELEASE.md` tagging commands.
+  - `.gitignore` adds `.*` and `.gradle`.
+  - `.specstory/` holds a saved AI chat history from 2026-01-09: about 4,600 lines and the bulk of the diff.
+- **Known issues (noticed, not changed):** `.*` in `.gitignore` ignores **every** dot-file and dot-folder for new files, including `.github/`. Files already tracked are unaffected.
+
+---
+
+## 4. Tests at a glance
+
+| Function | Firmware tests | App-side tests (George workspace) |
+|---|---|---|
+| T-11 persistence | `test_companion_node_prefs` (2 TEAM tests) | n/a |
+| T-02 capability | *planned* | `ble_responses_test.dart` |
+| T-06 settings frames | *planned* | `ble_commands_test.dart`, `ble_responses_test.dart` |
+| T-07 `#TEL:` payload | *planned* | `inband_telemetry_test.dart` (fixed vectors) |
+| T-03/T-04/T-05 forwarding | *planned* | `forwarding_*_test.dart` (app policy) |
+| T-08, T-09, T-10 | *planned* | n/a |
+
+Run the firmware tests with `pio test -e native -e native_kiss_modem` (or `python scripts/test.py MeshCore` in the
+TEAM workspace).
+
+---
+
+## 5. Taking a new upstream release
+
+The step-by-step procedure (pick an upstream `companion-vX.Y.Z` tag, move `stock`, merge on a branch, resolve
+conflicts, run the tests and builds) is maintained alongside the TEAM workspace tooling. Whatever the tool, after
+every upstream merge:
+
+1. Walk every **Merge watch** above and confirm the function still behaves as described.
+2. Confirm no upstream `CMD_`/`RESP_CODE_`/`PUSH_CODE_` value collides with section 2.
+3. Run the firmware tests and build every TEAM environment in T-13.
+4. Update section 1 (baseline) and add a change-log entry here.
+
+---
+
+## 6. Change log
+
+| Date | Change | Commit / branch |
+|---|---|---|
+| 2026-12-07 | Catalogue created from `stock..dev` (`dev`@`4e3bc757`, base `companion-v1.17.1`) | `docs/team-firmware-changes` |
