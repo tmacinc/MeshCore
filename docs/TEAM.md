@@ -181,7 +181,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:** `MyMesh.cpp` start of `queueMessage` and `onChannelMessageRecv`.
 - **History:** `71f86c86`.
 - **App dependency:** after re-connecting to a tracker, no backlog of messages arrives.
-- **Tests:** none yet (*planned*).
+- **Tests:** source guard (George `tests/firmware/guards`): both early returns must be present. The behaviour itself is checked on a device.
 - **Known issues:** because channel messages are dropped before any parsing, the radio can't react to a `#CAP:R:` request (relevant to the B-001 firmware fix).
 - **Merge watch:** both callbacks' signatures and their position relative to ACK handling.
 
@@ -194,7 +194,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:** `src/helpers/sensors/EnvironmentSensorManager.h/.cpp` (`gps_has_fix`, `start_gps`, `stop_gps`, `loop`, `querySensors`), `MyMesh.cpp` `hasValidGpsFix`.
 - **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect).
 - **App dependency:** the app falls back to phone GPS when the companion reports no fix. Firmware `v1.17.1.6` or later is needed for that (MeshCore-TEAM release notes).
-- **Tests:** none yet (*planned*).
+- **Tests:** source guards (George `tests/firmware/guards`) for every item in the merge watch below, plus the `gps_has_fix` member, `hasGpsUnit()` and `hasValidGpsFix()`. Each guard is proven to fail when its line is removed. The behaviour itself is checked on a device.
 - **Merge watch:** **high.** This was already lost once in a merge. Check all of: the `gps_has_fix` assignments in **both** `#if` branches of `loop()`, `stop_gps`, the `start_gps` guard, and the `addSwitch` in `querySensors`.
 
 ### T-10 · Name change triggers a hard reset
@@ -202,7 +202,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:** `MyMesh.cpp` `handleCmdFrame` (CMD_SET_ADVERT_NAME); `src/MeshCore.h` `MainBoard::hardReset()` (default calls `reboot()`); `src/helpers/ESP32Board.h` override.
 - **History:** early TEAM work (2026-01/02).
 - **App dependency:** the app renames with CMD_SET_ADVERT_NAME, waits 500 ms, then sends CMD_REBOOT itself (`ConnectionViewModel.confirmIdentityName`). The radio has usually already reset by then (it resets 100 ms after saving), so the app's reboot is a fallback.
-- **Tests:** none yet (*planned*: name-changed vs unchanged decision).
+- **Tests:** source guards (George `tests/firmware/guards`): the name-changed check, the `board.hardReset()` call, the `MainBoard::hardReset()` virtual and the ESP32 override. The reset itself is checked on a device.
 - **Merge watch:** `MainBoard` virtuals in `src/MeshCore.h`; upstream changes to CMD_SET_ADVERT_NAME.
 
 ### T-11 · Persistence of TEAM settings
@@ -257,7 +257,8 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 | T-06 settings frames | `tests/firmware` `test_team_commands` (13 in all, George) | `ble_commands_test.dart`, `ble_responses_test.dart` |
 | T-07 autonomous beacon | `tests/firmware` `test_team_autonomous` (15, George) | `inband_telemetry_test.dart` (same vectors) |
 | T-03/T-04/T-05 forwarding | `tests/firmware` `test_team_forwarding` (22, George) | `forwarding_*_test.dart` (app policy) |
-| T-08, T-09, T-10 | *planned* | n/a |
+| T-08, T-09, T-10 | `tests/firmware/guards` (source guards: hooks must be present) | n/a |
+| Wiring of T-02..T-07 | `tests/firmware/guards` (MyMesh still calls each `team_*` function) | n/a |
 
 Run the repo's firmware tests with `pio test -e native -e native_kiss_modem`. In the TEAM workspace,
 `python scripts/test.py MeshCore` runs those plus the TEAM tests in `tests/firmware`, which compile this
@@ -289,3 +290,4 @@ every upstream merge:
 | 2026-12-07 | T-07 logic moved into `team_autonomous.*` (no behaviour change) with 15 native tests; corrected the low-battery encoding description | `docs/team-firmware-changes` |
 | 2026-12-07 | T-03/T-04/T-05 logic moved into `team_forwarding.*` (no behaviour change) with 22 native tests | `docs/team-firmware-changes` |
 | 2026-12-07 | TEAM command frames (CMD 201–204, RESP 200, capability byte) moved into `team_commands.*` (no behaviour change) with 13 native tests | `docs/team-firmware-changes` |
+| 2026-12-07 | Source guards for the inline hooks (T-08/T-09/T-10) and for MyMesh's calls into `team_*` (no firmware change) | `docs/team-firmware-changes` |
