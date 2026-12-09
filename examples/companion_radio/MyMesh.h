@@ -90,6 +90,7 @@ struct AdvertPath {
 };
 
 #include "team_forwarding.h"  // TEAM smart forwarding (docs/TEAM.md T-03/T-04/T-05)
+#include "team_tracker.h"     // TEAM tracker identity (docs/TEAM.md T-15)
 
 class MyMesh : public BaseChatMesh, public DataStoreHost, public TeamForwardHost {
 public:
@@ -221,6 +222,7 @@ private:
   void updateForwardListPolicyState();
   bool shouldSendAutonomousUpdate();
   void runAutonomousMode();
+  void runTrackerAnnouncements();
 
   // helpers, short-cuts
   void saveChannels() { _store->saveChannels(this); }
@@ -255,6 +257,8 @@ private:
   double autonomous_last_lat;
   double autonomous_last_lon;
   bool autonomous_has_last_fix;
+
+  TeamTrackerSchedule tracker;  // tracker #CAP: timers (team_tracker.h)
 
   TransportKey send_scope;
 

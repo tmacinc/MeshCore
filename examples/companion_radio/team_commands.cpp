@@ -73,3 +73,29 @@ TeamCmdResult teamParseSetAutonomousSettings(const uint8_t* frame, size_t len, b
   *out = s;
   return TeamCmdResult::Ok;
 }
+
+TeamCmdResult teamParseAutonomousAlias(const uint8_t* frame, size_t len, char* out_alias, bool* out_present) {
+  const size_t start = 7;  // after [204][enabled][channel][interval u16][distance u16]
+  if (len <= start) {
+    *out_present = false;
+    return TeamCmdResult::Ok;
+  }
+  size_t n = 0;
+  while (start + n < len && frame[start + n] != 0) {
+    const uint8_t c = frame[start + n];
+    if (c < 0x20 || c == 0x7F) return TeamCmdResult::IllegalArg;
+    if (++n > TEAM_AUTONOMOUS_ALIAS_MAX) return TeamCmdResult::IllegalArg;
+  }
+  memcpy(out_alias, &frame[start], n);
+  out_alias[n] = 0;
+  *out_present = true;
+  return TeamCmdResult::Ok;
+}
+
+int teamWriteAutonomousAlias(uint8_t* out_frame, int i, const char* alias) {
+  for (size_t n = 0; n < TEAM_AUTONOMOUS_ALIAS_MAX && alias[n] != 0; n++) {
+    out_frame[i++] = (uint8_t)alias[n];
+  }
+  out_frame[i++] = 0;
+  return i;
+}

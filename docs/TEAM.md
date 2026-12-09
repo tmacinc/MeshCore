@@ -18,7 +18,8 @@ next upstream merge.
 | TEAM is based on | upstream release **`companion-v1.17.1`**, commit `d9296435` (2026-08-14) |
 | `stock` branch | points exactly at that upstream commit, and only moves when TEAM takes a new upstream release |
 | `dev` / `main` | TEAM integration / TEAM releases |
-| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.17.1.6` |
+| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.17.1.6`. `TEAM_VERSION` is bumped only when `dev` is merged into `main`; see *Versioning* in [RELEASE.md](../RELEASE.md) |
+| Release notes | [RELEASE_NOTES.md](../RELEASE_NOTES.md): user-facing changes, under *unreleased* until the next release |
 
 Everything TEAM adds is exactly:
 
@@ -47,10 +48,12 @@ Check this on every upstream update (section 5).
 | CMD 201 | `CMD_SET_MAX_HOPS` | `[201][max_hops 0–127]` | OK, or ERR 6 (illegal arg) if > 127 or missing |
 | CMD 202 | `CMD_SET_FORWARD_LIST` | `[202][count ≤ 20][6-byte key prefix × count]` | OK, or ERR 6 |
 | CMD 203 | `CMD_GET_AUTONOMOUS_SETTINGS` | `[203]` | RESP 200 |
-| CMD 204 | `CMD_SET_AUTONOMOUS_SETTINGS` | `[204][enabled][channel hash][interval s u16 LE][min distance m u16 LE]` (≥ 7 bytes) | OK, or ERR 6 if enabling without a GPS unit |
-| RESP 200 | `RESP_CODE_AUTONOMOUS_SETTINGS` | radio → app: `[200][enabled][channel hash][interval u16 LE][min distance u16 LE]` | |
+| CMD 204 | `CMD_SET_AUTONOMOUS_SETTINGS` | `[204][enabled][channel hash][interval s u16 LE][min distance m u16 LE]` (≥ 7 bytes), then optionally the tracker alias: UTF-8 up to `0x00` or the frame end, ≤ 24 bytes, no control characters. 7 bytes = alias unchanged; `[7 bytes][0x00]` = blank (T-15) | OK, or ERR 6 if enabling without a GPS unit or the alias is invalid (nothing saved) |
+| RESP 200 | `RESP_CODE_AUTONOMOUS_SETTINGS` | radio → app: `[200][enabled][channel hash][interval u16 LE][min distance u16 LE][alias][0x00]`. The alias and `0x00` are always sent (T-15), so a 7-byte reply means older firmware | |
 | SELF_INFO tail | capability byte | radio → app: after the node name, a NUL then **`0x03`** (`0x01` forwarding \| `0x02` autonomous). Stock firmware sends no byte here, which the app reads as stock. | |
 | `#TEL:` | autonomous beacon | channel text, see T-07 | |
+| `#CAP:` | tracker capability | channel text `#CAP:2:<flags>:<key prefix 12 hex>:-:<alias>`, see T-15 | |
+| `#CAP:R:` | advert request | channel text `#CAP:R:<key prefix or ->:<radio name>`, answered by a tracker, see T-15 | flood advert + `#CAP:` |
 
 ---
 
@@ -144,7 +147,8 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Where:**
   - The frame and range logic is in `team_commands.*`: `TeamAutonomousSettings`, `teamParseSetAutonomousSettings` (clamps; refuses enabling without GPS), `teamWriteAutonomousSettings` (RESP 200) and `teamClampAutonomousSettings`, which is also used in `begin()`.
   - The wiring is in `MyMesh.cpp`: `handleCmdFrame` (CMD 203/204: dispatch, OK/ERR, saving prefs, turning GPS on) and the constructor defaults.
-  - `NodePrefs.h` holds `autonomous_*`, persisted as `auto.en/chan/int/dist`.
+  - `NodePrefs.h` holds `autonomous_*`, persisted as `auto.en/chan/int/dist/alias`.
+  - The tracker alias in CMD 203/204 is part of T-15.
   - `SensorManager.h` has `hasGpsUnit()`; EnvironmentSensorManager returns `gps_detected`.
 - **History:** `c266a073`, `71f86c86`, `cfdd48d0`/`d74fefbb` (auto GPS enable). Moved into `team_commands.*` with no behaviour change (D-037).
 - **App dependency:** `BleCommands.buildGet/SetAutonomousSettings`, `AutonomousSettingsResponse`. The app allows 0–65535 for interval and distance; the firmware clamps silently (TEAM workspace bug B-013).
@@ -173,7 +177,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - **App side:** `inband_telemetry_test.dart`.
 - **Known issues:**
   - The battery byte wraps above 4273 mV, because there's no upper clamp: 4274 mV is sent as 2, 4300 mV as 4 (B-003; pinned as a known bug).
-  - An autonomous tracker never advertises and doesn't answer `#CAP:R:`, so teammates who didn't exchange keys while a phone was connected can't add it as a contact (B-001, firmware part, open).
+  - ~~An autonomous tracker never advertises and doesn't answer `#CAP:R:`~~ (B-001, firmware part): addressed by T-15 (F-002), which sends a flood advert in answer to `#CAP:R:`.
 - **Merge watch:** `sendGroupMessage`, `searchChannelsByHash`, `encode_base64` linkage (base64.hpp is compiled once, by `BaseChatMesh.cpp`; `team_autonomous.cpp` only declares it), `board.getBattMilliVolts()`.
 
 ### T-08 · Autonomous mode drops incoming messages
@@ -182,7 +186,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **History:** `71f86c86`.
 - **App dependency:** after re-connecting to a tracker, no backlog of messages arrives.
 - **Tests:** source guard (George `tests/firmware/guards`): both early returns must be present. The behaviour itself is checked on a device.
-- **Known issues:** because channel messages are dropped before any parsing, the radio can't react to a `#CAP:R:` request (relevant to the B-001 firmware fix).
+- **Known issues:** none. T-15 checks for a `#CAP:R:` naming this radio just **before** the channel-message drop.
 - **Merge watch:** both callbacks' signatures and their position relative to ACK handling.
 
 ### T-09 · GPS fix tracking
@@ -206,7 +210,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **Merge watch:** `MainBoard` virtuals in `src/MeshCore.h`; upstream changes to CMD_SET_ADVERT_NAME.
 
 ### T-11 · Persistence of TEAM settings
-- **What:** `flood_max` and the autonomous settings are registered in `NodePrefs::structure()` so they survive reboots (`repeat.f_max`, `auto.{en,chan,int,dist}`). `RepeatPrefs` and the new `AutonomousPrefs` get a parent pointer to reach those fields.
+- **What:** `flood_max` and the autonomous settings are registered in `NodePrefs::structure()` so they survive reboots (`repeat.f_max`, `auto.{en,chan,int,dist,alias}`). `RepeatPrefs` and the new `AutonomousPrefs` get a parent pointer to reach those fields.
 - **Where:** `examples/companion_radio/NodePrefs.h`.
 - **History:** carried through upstream's move to `/prefs.json`.
 - **Tests:** **yes**: `test/test_companion_node_prefs` `TeamCustomFieldsRoundTrip`, `TeamCustomFieldDefaults` (pass on `dev`@`4e3bc757`).
@@ -245,6 +249,32 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - `.specstory/` holds a saved AI chat history from 2026-01-09: about 4,600 lines and the bulk of the diff.
 - **Known issues (noticed, not changed):** `.*` in `.gitignore` ignores **every** dot-file and dot-folder for new files, including `.github/`. Files already tracked are unaffected.
 
+### T-15 · Tracker identity: its own `#CAP:` and the `#CAP:R:` answer
+- **What:** with autonomous mode on, the radio is a teammate of its own rather than part of the phone that set it up.
+  - **Alias:** a tracker name stored on the radio (CMD 204, ≤ 24 bytes) and kept while autonomous is off. Blank means teammates see the radio name. The radio name itself is never changed.
+  - **`#CAP:`:** `#CAP:2:<flags>:<first 6 bytes of its key, 12 hex>:-:<alias>` on the autonomous channel, sender = radio name, no app ID (`-`). Flags `0x0F` (custom firmware, forwarding, autonomous capable, autonomous enabled), plus `0x10` while `flood_max > 0`. The forwarding and autonomous-capable bits follow `teamCapabilityFlags()` (T-02).
+  - **`#CAP:R:`:** a request on the autonomous channel whose radio name (after the first `": "`, trimmed) equals this radio's name gets a flood advert (default scope, `advert_loc_policy` as for CMD_SEND_SELF_ADVERT) and a `#CAP:`. The key prefix in the request is ignored, as in the app.
+  - **When,** copied from the app's `CapabilityPublisher`:
+    - change: 20 s after boot (if on), CMD 201 or CMD 204; restarts on each;
+    - discovery: 2 min after a new contact; restarts on each;
+    - request: 0–3 s random delay; requests within 10 s of a pending or sent reply share it;
+    - periodic: hourly ±5 min.
+
+    Everything due at once goes out as one `#CAP:`. A change or discovery `#CAP:` identical to the last one sent (same text, channel, radio name) is skipped; request and periodic always send. Disabling stops everything and forgets the last send.
+  - **Phone connected:** nothing is sent. A due discovery, request or periodic is dropped (periodic is rescheduled); a due change goes out after the phone disconnects.
+- **Where:**
+  - The logic is in [`team_tracker.h/.cpp`](../examples/companion_radio/team_tracker.h): `teamTrackerCapFlags`, `teamBuildTrackerCap`, `teamIsCapRequestFor`, and the schedule (`teamTrackerOnSettingsChanged`, `…OnNewContact`, `…OnRequest`, `…SchedulePeriodic`, `…Tick`, `…ShouldSend`, `…MarkSent`). Pure C++, natively tested.
+  - The alias frames are in `team_commands.*`: `teamParseAutonomousAlias`, `teamWriteAutonomousAlias`. `TEAM_AUTONOMOUS_ALIAS_MAX` is in `team_protocol.h`.
+  - The wiring is in `MyMesh.cpp`: the constructor, `begin()`, `onDiscoveredContact`, `onChannelMessageRecv` (before the T-08 drop), CMD 201/203/204 in `handleCmdFrame`, and `runTrackerAnnouncements` (called from `loop()`), which sends.
+  - `NodePrefs.h` holds `autonomous_alias`, persisted as `auto.alias`.
+- **History:** F-002 (TEAM workspace D-039, D-040, D-043, D-044), branch `feat/tracker-identity`.
+- **App dependency:** `CapabilityMessage.parse` / `CapabilityRequest.parse` (the strings above are pinned against `CapabilityMessage.encode()`). The app's Tracker sheet sends and reads the alias (F-002 app part). Older apps ignore the alias bytes in RESP 200.
+- **Tests:**
+  - **Firmware:** George `tests/firmware/test/test_team_tracker`, 20 tests: `#CAP:` text and flags, `#CAP:R:` matching, every trigger, merging, phone-connected rules, duplicate skipping, the `millis()` wrap. `test_team_commands` has 6 alias tests (blank, terminator, UTF-8, limits, the RESP 200 tail). `test_companion_node_prefs` round-trips `auto.alias`.
+  - **Wiring:** source guards for every call above, and that the `#CAP:R:` check comes before the T-08 drop.
+- **Known issues:** the alias is not checked for valid UTF-8 (the app sends valid UTF-8).
+- **Merge watch:** `onChannelMessageRecv` (order relative to the T-08 drop), `onDiscoveredContact`'s `is_new`, `createSelfAdvert` / `sendFloodScoped`, `sendGroupMessage`, `searchChannelsByHash`.
+
 ---
 
 ## 4. Tests at a glance
@@ -254,11 +284,12 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 | T-11 persistence | `test_companion_node_prefs` (2 TEAM tests) | n/a |
 | T-01 protocol codes | `tests/firmware` `test_team_commands` | `ble_commands_test.dart` |
 | T-02 capability | `tests/firmware` `test_team_commands` | `ble_responses_test.dart` |
-| T-06 settings frames | `tests/firmware` `test_team_commands` (13 in all, George) | `ble_commands_test.dart`, `ble_responses_test.dart` |
+| T-06 settings frames | `tests/firmware` `test_team_commands` (20 in all, George) | `ble_commands_test.dart`, `ble_responses_test.dart` |
 | T-07 autonomous beacon | `tests/firmware` `test_team_autonomous` (15, George) | `inband_telemetry_test.dart` (same vectors) |
 | T-03/T-04/T-05 forwarding | `tests/firmware` `test_team_forwarding` (22, George) | `forwarding_*_test.dart` (app policy) |
+| T-15 tracker identity | `tests/firmware` `test_team_tracker` (20, George), alias tests in `test_team_commands`, `test_companion_node_prefs` | `capability_message` (repo), `ble_*_test.dart` (app part of F-002) |
 | T-08, T-09, T-10 | `tests/firmware/guards` (source guards: hooks must be present) | n/a |
-| Wiring of T-02..T-07 | `tests/firmware/guards` (MyMesh still calls each `team_*` function) | n/a |
+| Wiring of T-02..T-07, T-15 | `tests/firmware/guards` (MyMesh still calls each `team_*` function) | n/a |
 
 Run the repo's firmware tests with `pio test -e native -e native_kiss_modem`. In the TEAM workspace,
 `python scripts/test.py MeshCore` runs those plus the TEAM tests in `tests/firmware`, which compile this
@@ -291,3 +322,4 @@ every upstream merge:
 | 2026-12-07 | T-03/T-04/T-05 logic moved into `team_forwarding.*` (no behaviour change) with 22 native tests | `docs/team-firmware-changes` |
 | 2026-12-07 | TEAM command frames (CMD 201–204, RESP 200, capability byte) moved into `team_commands.*` (no behaviour change) with 13 native tests | `docs/team-firmware-changes` |
 | 2026-12-07 | Source guards for the inline hooks (T-08/T-09/T-10) and for MyMesh's calls into `team_*` (no firmware change) | `docs/team-firmware-changes` |
+| 2026-12-08 | T-15 tracker identity (F-002): alias in CMD 203/204, the tracker's own `#CAP:` and its `#CAP:R:` answer, with 26 native tests and source guards | `feat/tracker-identity` |

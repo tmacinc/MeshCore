@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint> // For uint8_t, uint32_t
 #include <helpers/ConfigSerializer.h>
+#include "team_protocol.h"  // TEAM_AUTONOMOUS_ALIAS_MAX
 
 #define TELEM_MODE_DENY            0
 #define TELEM_MODE_ALLOW_FLAGS     1     // use contact.flags
@@ -49,6 +50,7 @@ public:
   uint8_t  autonomous_channel_hash = 0;    // reserved for channel-targeted autonomous telemetry
   uint16_t autonomous_interval_sec = 30;   // autonomous interval (seconds)
   uint16_t autonomous_min_distance_m = 0;  // min movement trigger in meters (0=disabled)
+  char     autonomous_alias[TEAM_AUTONOMOUS_ALIAS_MAX + 1];  // tracker name in its #CAP: ("" = radio name)
 
 private:
   class RadioPrefs : public ConfigSerializer {  // COPIED from CommonCLI (for now)
@@ -121,6 +123,7 @@ private:
       def("chan", _parent->autonomous_channel_hash);
       def("int", _parent->autonomous_interval_sec);      // interval in seconds
       def("dist", _parent->autonomous_min_distance_m);   // min movement trigger in metres
+      def("alias", _parent->autonomous_alias, sizeof(_parent->autonomous_alias));  // tracker name
     }
   public:
     AutonomousPrefs(NodePrefs* parent) : _parent(parent) { }
@@ -165,6 +168,7 @@ public:
   NodePrefs() : radio(this), gps(this), repeat(this), companion(this), autonomous(this) {
     node_name[0] = 0;
     default_scope_name[0] = 0;
+    autonomous_alias[0] = 0;
     memset(default_scope_key, 0, sizeof(default_scope_key));
   }
   // new accessor methods

@@ -18,3 +18,6 @@
 
 // TEAM custom response codes (200-254)
 #define RESP_CODE_AUTONOMOUS_SETTINGS 200
+
+// Autonomous tracker alias (CMD 203/204 tail, #CAP: alias): UTF-8 bytes, the app's CAP alias limit
+#define TEAM_AUTONOMOUS_ALIAS_MAX     24

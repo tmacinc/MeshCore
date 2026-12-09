@@ -87,15 +87,16 @@ TEST(CompanionNodePrefs, TeamCustomFieldsRoundTrip) {
   saved.autonomous_channel_hash = 0x2A;
   saved.autonomous_interval_sec = 120;
   saved.autonomous_min_distance_m = 250;
+  strcpy(saved.autonomous_alias, "Truck 2");
 
   CaptureStream output;
   ASSERT_TRUE(saved.saveSerial(output));
   // Assert the exact nested blocks: "int" is also a GPSPrefs key, so a loose
   // substring match would not prove the value came from the autonomous object.
   EXPECT_NE(std::string::npos, output.text().find("repeat:{disable:1,f_max:3}"));
-  EXPECT_NE(std::string::npos, output.text().find("auto:{en:1,chan:42,int:120,dist:250}"));
+  EXPECT_NE(std::string::npos, output.text().find("auto:{en:1,chan:42,int:120,dist:250,alias:\"Truck 2\"}"));
 
-  ReplayStream input("{repeat:{disable:0,f_max:7},auto:{en:1,chan:9,int:45,dist:1000}}");
+  ReplayStream input("{repeat:{disable:0,f_max:7},auto:{en:1,chan:9,int:45,dist:1000,alias:\"Trk: 9\"}}");
   NodePrefs loaded;
   ASSERT_TRUE(loaded.loadSerial(input));
   EXPECT_EQ(7, loaded.flood_max);
@@ -104,6 +105,7 @@ TEST(CompanionNodePrefs, TeamCustomFieldsRoundTrip) {
   EXPECT_EQ(9, loaded.autonomous_channel_hash);
   EXPECT_EQ(45, loaded.autonomous_interval_sec);
   EXPECT_EQ(1000, loaded.autonomous_min_distance_m);
+  EXPECT_STREQ("Trk: 9", loaded.autonomous_alias);
 }
 
 // Defaults must be safe when no prefs file exists yet.

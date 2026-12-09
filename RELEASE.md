@@ -14,6 +14,13 @@ It will automatically build firmware when one of the following tag formats are p
 - Once the firmware has been built, a new (draft) GitHub Release will be created.
 - You will need to update the release notes, and publish it.
 
+## Versioning (Team Edition)
+
+- The companion firmware version is the upstream version plus a TEAM build number: `FIRMWARE_VERSION` + `"." TEAM_VERSION`, both in [`MyMesh.h`](examples/companion_radio/MyMesh.h), e.g. `v1.17.1.6`.
+- `TEAM_VERSION` is bumped **only when `dev` is merged into `main`** for a release. Feature and fix branches never change it.
+- At that merge, the *unreleased* heading in [RELEASE_NOTES.md](RELEASE_NOTES.md) becomes the new version, and the release is tagged `companion-v<version>` (e.g. `companion-v1.17.1.7`) with the commands below. The GitHub release notes are taken from that section.
+- Taking a new upstream release changes `FIRMWARE_VERSION` (see [docs/TEAM.md](docs/TEAM.md), section 5).
+
 ## Commands
 
 Create and push a tag (replace `companion` and version as needed):

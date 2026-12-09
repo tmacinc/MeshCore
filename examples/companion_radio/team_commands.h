@@ -50,3 +50,13 @@ int teamWriteAutonomousSettings(uint8_t* out_frame, const TeamAutonomousSettings
 // unit is refused (NoGpsUnit).
 TeamCmdResult teamParseSetAutonomousSettings(const uint8_t* frame, size_t len, bool has_gps_unit,
                                              TeamAutonomousSettings* out);
+
+// Tracker alias after the 7 settings bytes of CMD 204 (docs/TEAM.md T-15). A 7-byte frame carries none:
+// *out_present = false, the stored alias stays. Otherwise the alias runs to the first 0x00 or the frame end,
+// so [7 bytes][0x00] sets it blank. More than TEAM_AUTONOMOUS_ALIAS_MAX bytes, or a control character
+// (< 0x20, 0x7F), is IllegalArg. out_alias needs TEAM_AUTONOMOUS_ALIAS_MAX + 1 bytes; untouched on error.
+TeamCmdResult teamParseAutonomousAlias(const uint8_t* frame, size_t len, char* out_alias, bool* out_present);
+
+// Appends the alias and a 0x00 to RESP 200 at i (always, so a 7-byte reply means firmware without
+// alias support). Returns the new frame length.
+int teamWriteAutonomousAlias(uint8_t* out_frame, int i, const char* alias);

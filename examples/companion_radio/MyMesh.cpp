@@ -357,6 +357,8 @@ void MyMesh::onContactsFull() {
 }
 
 void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
+  if (is_new) teamTrackerOnNewContact(tracker, millis());  // tracker #CAP: discovery timer, docs/TEAM.md T-15
+
   if (_serial->isConnected()) {
     if (is_new) {
       writeContactRespFrame(PUSH_CODE_NEW_ADVERT, contact);
@@ -650,6 +652,54 @@ void MyMesh::runAutonomousMode() {
                      (unsigned int)_prefs.autonomous_min_distance_m);
 }
 
+void MyMesh::runTrackerAnnouncements() {
+  // Scheduling lives in team_tracker.cpp (docs/TEAM.md T-15); this sends.
+  const uint32_t now = millis();
+  const TeamTrackerAction a = teamTrackerTick(tracker, now, _serial && _serial->isConnected());
+  if (a.schedule_periodic) {
+    const int32_t jitter = (int32_t)getRNG()->nextInt(0, 2 * TEAM_TRACKER_PERIODIC_JITTER_MS + 1)
+                           - TEAM_TRACKER_PERIODIC_JITTER_MS;
+    teamTrackerSchedulePeriodic(tracker, now, jitter);
+  }
+  if (!a.send_cap) return;
+
+  if (a.advert) {  // answer to #CAP:R:: a signed advert is the only way for them to add this radio
+    mesh::Packet* pkt;
+    if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
+      pkt = createSelfAdvert(_prefs.node_name);
+    } else {
+      pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+    }
+    if (pkt) {
+      TransportKey default_scope;
+      memcpy(&default_scope.key, _prefs.default_scope_key, sizeof(default_scope.key));
+      sendFloodScoped(default_scope, pkt, 0);
+      MESH_DEBUG_PRINTLN("TRACKER: flood advert sent");
+    }
+  }
+
+  mesh::GroupChannel channel;
+  if (_prefs.autonomous_channel_hash == 0
+      || searchChannelsByHash(&_prefs.autonomous_channel_hash, &channel, 1) < 1) {
+    MESH_DEBUG_PRINTLN("TRACKER: skip #CAP: - channel hash=0x%02x not found",
+                       (unsigned)_prefs.autonomous_channel_hash);
+    return;
+  }
+  char cap[TEAM_TRACKER_CAP_MAX];
+  teamBuildTrackerCap(teamTrackerCapFlags(_prefs.flood_max > 0), self_id.pub_key, _prefs.autonomous_alias,
+                      cap, sizeof(cap));
+  if (!teamTrackerShouldSend(tracker, a, cap, _prefs.autonomous_channel_hash, _prefs.node_name)) {
+    MESH_DEBUG_PRINTLN("TRACKER: skip #CAP: - nothing changed");
+    return;
+  }
+  if (sendGroupMessage(getRTCClock()->getCurrentTime(), channel, _prefs.node_name, cap, strlen(cap))) {
+    teamTrackerMarkSent(tracker, cap, _prefs.autonomous_channel_hash, _prefs.node_name);
+    MESH_DEBUG_PRINTLN("TRACKER: sent %s", cap);
+  } else {
+    MESH_DEBUG_PRINTLN("TRACKER: #CAP: sendGroupMessage FAILED");
+  }
+}
+
 bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   // Forwarding control for companion radios. Either mode enables forwarding:
   //  - stock client repeat: repeat byte in CMD_SET_RADIO_PARAMS (allowed repeat frequencies only).
@@ -758,6 +808,13 @@ void MyMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uin
 
 void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp,
                                   const char *text) {
+  // Tracker: a #CAP:R: naming this radio on the autonomous channel gets an answer (docs/TEAM.md T-15).
+  if (_prefs.autonomous_enabled && channel.hash[0] == _prefs.autonomous_channel_hash
+      && teamIsCapRequestFor(text, _prefs.node_name)) {
+    if (teamTrackerOnRequest(tracker, millis(), getRNG()->nextInt(0, TEAM_TRACKER_REQUEST_JITTER_MS))) {
+      MESH_DEBUG_PRINTLN("TRACKER: #CAP:R: for this radio, reply scheduled");
+    }
+  }
   // Autonomous mode: drop channel messages — no storage needed for a GPS beacon/forwarder.
   if (_prefs.autonomous_enabled) return;
 
@@ -1096,6 +1153,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   autonomous_last_lat = 0.0;
   autonomous_last_lon = 0.0;
   autonomous_has_last_fix = false;
+  teamTrackerReset(tracker);
 
   // defaults
   _prefs.airtime_factor = 1.0;
@@ -1111,6 +1169,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.autonomous_channel_hash = 0;
   _prefs.autonomous_interval_sec = 30;
   _prefs.autonomous_min_distance_m = 0;
+  _prefs.autonomous_alias[0] = 0;
   _prefs.radio_fem_rxgain = 1;
   _prefs.radio_fem_txgain = 0;
   //_prefs.rx_delay_base = 10.0f;  enable once new algo fixed
@@ -1181,6 +1240,7 @@ void MyMesh::begin(bool has_display) {
     _prefs.autonomous_interval_sec = s.interval_sec;
     _prefs.autonomous_min_distance_m = s.min_distance_m;
   }
+  teamTrackerOnSettingsChanged(tracker, _prefs.autonomous_enabled, millis());  // docs/TEAM.md T-15
 
 #ifdef BLE_PIN_CODE // 123456 by default
   if (_prefs.ble_pin == 0) {
@@ -1726,6 +1786,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (teamParseSetMaxHops(cmd_frame, len, &max_hops) == TeamCmdResult::Ok) {
       _prefs.flood_max = max_hops;
       savePrefs();
+      teamTrackerOnSettingsChanged(tracker, _prefs.autonomous_enabled, millis());  // #CAP: flag 0x10, T-15
       MESH_DEBUG_PRINTLN("OK: CMD_SET_MAX_HOPS: %d", (uint32_t)max_hops);
       writeOKFrame();
     } else if (len >= 2) {
@@ -2291,11 +2352,19 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_GET_AUTONOMOUS_SETTINGS) {  // docs/TEAM.md T-06
     const TeamAutonomousSettings s = {_prefs.autonomous_enabled, _prefs.autonomous_channel_hash,
                                       _prefs.autonomous_interval_sec, _prefs.autonomous_min_distance_m};
-    _serial->writeFrame(out_frame, teamWriteAutonomousSettings(out_frame, s));
+    const int n = teamWriteAutonomousSettings(out_frame, s);
+    _serial->writeFrame(out_frame, teamWriteAutonomousAlias(out_frame, n, _prefs.autonomous_alias));  // T-15
   } else if (cmd_frame[0] == CMD_SET_AUTONOMOUS_SETTINGS && len >= 7) {  // docs/TEAM.md T-06
     TeamAutonomousSettings s;
     if (teamParseSetAutonomousSettings(cmd_frame, len, sensors.hasGpsUnit(), &s) != TeamCmdResult::Ok) {
       MESH_DEBUG_PRINTLN("Error: CMD_SET_AUTONOMOUS_SETTINGS: No GPS unit detected");
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+      return;
+    }
+    char alias[TEAM_AUTONOMOUS_ALIAS_MAX + 1];
+    bool alias_present = false;
+    if (teamParseAutonomousAlias(cmd_frame, len, alias, &alias_present) != TeamCmdResult::Ok) {  // T-15
+      MESH_DEBUG_PRINTLN("Error: CMD_SET_AUTONOMOUS_SETTINGS: invalid alias");
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
       return;
     }
@@ -2304,9 +2373,11 @@ void MyMesh::handleCmdFrame(size_t len) {
     _prefs.autonomous_channel_hash = s.channel_hash;
     _prefs.autonomous_interval_sec = s.interval_sec;
     _prefs.autonomous_min_distance_m = s.min_distance_m;
+    if (alias_present) strcpy(_prefs.autonomous_alias, alias);
     if (s.enabled) _prefs.gps_enabled = 1;  // autonomous mode requires GPS
 
     savePrefs();
+    teamTrackerOnSettingsChanged(tracker, s.enabled, millis());  // docs/TEAM.md T-15
     writeOKFrame();
   } else {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -2532,6 +2603,7 @@ void MyMesh::loop() {
 
   updateForwardListPolicyState();
   runAutonomousMode();
+  runTrackerAnnouncements();
 
   if (_cli_rescue) {
     checkCLIRescueCmd();
