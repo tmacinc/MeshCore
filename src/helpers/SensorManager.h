@@ -27,6 +27,7 @@ public:
   // Override in managers where getLocationProvider() doesn't reflect detection
   // status (e.g. EnvironmentSensorManager initialises the provider unconditionally).
   virtual bool hasGpsUnit() { return getLocationProvider() != NULL; }
+  virtual bool isGPSDetected() const { return false; }
 
   // Helper functions to manage setting by keys (useful in many places ...)
   const char* getSettingByKey(const char* key) {

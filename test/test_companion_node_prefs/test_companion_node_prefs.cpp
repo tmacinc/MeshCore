@@ -77,47 +77,6 @@ TEST(CompanionNodePrefs, RxGainSettingsRoundTripIndependently) {
 }
 #endif
 
-// TEAM: guards against the custom fields silently resetting on reboot.
-// These live outside upstream's prefs set, so they must be explicitly
-// registered in NodePrefs::structure() to survive saveSerial/loadSerial.
-TEST(CompanionNodePrefs, TeamCustomFieldsRoundTrip) {
-  NodePrefs saved;
-  saved.flood_max = 3;
-  saved.autonomous_enabled = 1;
-  saved.autonomous_channel_hash = 0x2A;
-  saved.autonomous_interval_sec = 120;
-  saved.autonomous_min_distance_m = 250;
-  strcpy(saved.autonomous_alias, "Truck 2");
-
-  CaptureStream output;
-  ASSERT_TRUE(saved.saveSerial(output));
-  // Assert the exact nested blocks: "int" is also a GPSPrefs key, so a loose
-  // substring match would not prove the value came from the autonomous object.
-  EXPECT_NE(std::string::npos, output.text().find("repeat:{disable:1,f_max:3}"));
-  EXPECT_NE(std::string::npos, output.text().find("auto:{en:1,chan:42,int:120,dist:250,alias:\"Truck 2\"}"));
-
-  ReplayStream input("{repeat:{disable:0,f_max:7},auto:{en:1,chan:9,int:45,dist:1000,alias:\"Trk: 9\"}}");
-  NodePrefs loaded;
-  ASSERT_TRUE(loaded.loadSerial(input));
-  EXPECT_EQ(7, loaded.flood_max);
-  EXPECT_TRUE(loaded.isRepeatEn());
-  EXPECT_EQ(1, loaded.autonomous_enabled);
-  EXPECT_EQ(9, loaded.autonomous_channel_hash);
-  EXPECT_EQ(45, loaded.autonomous_interval_sec);
-  EXPECT_EQ(1000, loaded.autonomous_min_distance_m);
-  EXPECT_STREQ("Trk: 9", loaded.autonomous_alias);
-}
-
-// Defaults must be safe when no prefs file exists yet.
-TEST(CompanionNodePrefs, TeamCustomFieldDefaults) {
-  NodePrefs fresh;
-  EXPECT_EQ(0, fresh.flood_max);              // forwarding off until app sets it
-  EXPECT_EQ(0, fresh.autonomous_enabled);
-  EXPECT_EQ(30, fresh.autonomous_interval_sec);
-  EXPECT_EQ(0, fresh.autonomous_min_distance_m);
-  EXPECT_FALSE(fresh.isRepeatEn());           // disable_fwd defaults to 1
-}
-
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

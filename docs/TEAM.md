@@ -15,10 +15,10 @@ next upstream merge.
 | | |
 |---|---|
 | Upstream | [meshcore-dev/MeshCore](https://github.com/meshcore-dev/MeshCore) |
-| TEAM is based on | upstream release **`companion-v1.17.1`**, commit `d9296435` (2026-08-14) |
+| TEAM is based on | upstream release **`companion-v1.18.0`**, commit `81dbae59` (2026-10-15; merged on `chore/upstream-v1-18-0`; previously `companion-v1.17.1`, `d9296435`) |
 | `stock` branch | points exactly at that upstream commit, and only moves when TEAM takes a new upstream release |
 | `dev` / `main` | TEAM integration / TEAM releases |
-| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.17.1.6`. `TEAM_VERSION` is bumped only when `dev` is merged into `main`; see *Versioning* in [RELEASE.md](../RELEASE.md) |
+| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.18.0.6`. `TEAM_VERSION` is bumped only when `dev` is merged into `main`; see *Versioning* in [RELEASE.md](../RELEASE.md) |
 | Release notes | [RELEASE_NOTES.md](../RELEASE_NOTES.md): user-facing changes, under *unreleased* until the next release |
 
 Everything TEAM adds is exactly:
@@ -72,7 +72,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **App dependency:** every code in section 2.
 - **Tests:** `test_team_commands` `TeamProtocol.CodesTheAppUses` pins the code values. A check that no TEAM code collides with an upstream `CMD_`/`RESP_CODE_`/`PUSH_CODE_` value is still *planned*, as part of the upstream-update procedure.
 - **Known issues:** CMD 200 is defined but unused on both sides. The README states `v1.17.1.5`, while `TEAM_VERSION` is `"6"`.
-- **Merge watch:** upstream adding codes ≥ 200; `FIRMWARE_VERSION` bump (the TEAM suffix restarts relative to it).
+- **Merge watch:** upstream adding codes ≥ 200; `FIRMWARE_VERSION` bump (take upstream's value; the TEAM suffix keeps counting across upstream releases, e.g. `v1.17.1.6` → `v1.18.0.6`).
 
 ### T-02 · Capability flags in SELF_INFO
 - **What:** at the end of `RESP_CODE_SELF_INFO`, after a NUL terminator for the node name, the radio sends one capability byte. The app uses it to detect TEAM firmware and to show or hide TEAM-only features.
@@ -196,7 +196,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
   - `start_gps()` returns early if GPS is already running, so connecting a phone doesn't reset an existing fix.
   - `MyMesh::hasValidGpsFix()` gates the autonomous beacon.
 - **Where:** `src/helpers/sensors/EnvironmentSensorManager.h/.cpp` (`gps_has_fix`, `start_gps`, `stop_gps`, `loop`, `querySensors`), `MyMesh.cpp` `hasValidGpsFix`.
-- **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect).
+- **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect). Upstream `companion-v1.18.0`: GPS detection at boot (`initBasicGPS`, behind `hasGpsUnit()`) now polls Serial1 for up to ~5 s instead of once after 1 s, for slow cold-start modules; and upstream added its own `isGPSDetected()` (default `false`). TEAM keeps `hasGpsUnit()` alongside it (default: a location provider exists), since the CMD 204 GPS check (T-06) and the source guards use it.
 - **App dependency:** the app falls back to phone GPS when the companion reports no fix. Firmware `v1.17.1.6` or later is needed for that (MeshCore-TEAM release notes).
 - **Tests:** source guards (George `tests/firmware/guards`) for every item in the merge watch below, plus the `gps_has_fix` member, `hasGpsUnit()` and `hasValidGpsFix()`. Each guard is proven to fail when its line is removed. The behaviour itself is checked on a device.
 - **Merge watch:** **high.** This was already lost once in a merge. Check all of: the `gps_has_fix` assignments in **both** `#if` branches of `loop()`, `stop_gps`, the `start_gps` guard, and the `addSwitch` in `querySensors`.
@@ -213,15 +213,15 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 - **What:** `flood_max` and the autonomous settings are registered in `NodePrefs::structure()` so they survive reboots (`repeat.f_max`, `auto.{en,chan,int,dist,alias}`). `RepeatPrefs` and the new `AutonomousPrefs` get a parent pointer to reach those fields.
 - **Where:** `examples/companion_radio/NodePrefs.h`.
 - **History:** carried through upstream's move to `/prefs.json`.
-- **Tests:** **yes**: `test/test_companion_node_prefs` `TeamCustomFieldsRoundTrip`, `TeamCustomFieldDefaults` (pass on `dev`@`4e3bc757`).
-- **Merge watch:** upstream editing `NodePrefs.h`, especially un-commenting its own `f_max`.
+- **Tests:** **yes**: George `tests/firmware` `test_team_prefs` (round trip, defaults, and a prefs file from before `companion-v1.18.0`). They moved there from this repo's `test_companion_node_prefs` with the v1.18.0 merge: `NodePrefs` now needs `CommonRadioPrefs.cpp`, which drives the radio, so the repo's native env can't link it (upstream's own prefs test is `#if 0`). The George test stubs its two out-of-line methods.
+- **Merge watch:** upstream editing `NodePrefs.h`, especially un-commenting its own `f_max`; the `structure()` block order (`auto` sits after `comp`, before upstream's `custom`/`wifi`) and the constructor's member list.
 
 ### T-12 · On-device UI
 - **What:**
   - The splash screen shows "MeshCore" / "Team Edition" / TEAM version / build date instead of the logo and website.
   - In autonomous mode, the home screen shows "AUTONOMOUS" (plus the BLE PIN when unpaired, so it can still be paired to switch the mode off), and message previews and haptics are suppressed.
-- **Where:** `examples/companion_radio/ui-new/UITask.cpp`, `ui-orig/UITask.cpp`.
-- **History:** `d2fb717a`.
+- **Where:** `examples/companion_radio/ui-new/UITask.cpp`, `ui-orig/UITask.cpp`. The preview suppression is the autonomous check at the top of `onMessageRecv` and `onChannelMessageRecv` in both variants.
+- **History:** `d2fb717a`. Upstream `companion-v1.18.0` replaced `newMsg()`/`msgRead()` with `onMessageRecv()`, `onChannelMessageRecv()` and `onQueueSizeChanged()`; the check moved into both message callbacks.
 - **Tests:** none (display code; checked on device).
 - **Merge watch:** upstream UI refactors (both UI variants).
 
@@ -281,7 +281,7 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 
 | Function | Firmware tests | App-side tests (George workspace) |
 |---|---|---|
-| T-11 persistence | `test_companion_node_prefs` (2 TEAM tests) | n/a |
+| T-11 persistence | `tests/firmware` `test_team_prefs` (3, George) | n/a |
 | T-01 protocol codes | `tests/firmware` `test_team_commands` | `ble_commands_test.dart` |
 | T-02 capability | `tests/firmware` `test_team_commands` | `ble_responses_test.dart` |
 | T-06 settings frames | `tests/firmware` `test_team_commands` (20 in all, George) | `ble_commands_test.dart`, `ble_responses_test.dart` |
@@ -323,3 +323,4 @@ every upstream merge:
 | 2026-12-07 | TEAM command frames (CMD 201–204, RESP 200, capability byte) moved into `team_commands.*` (no behaviour change) with 13 native tests | `docs/team-firmware-changes` |
 | 2026-12-07 | Source guards for the inline hooks (T-08/T-09/T-10) and for MyMesh's calls into `team_*` (no firmware change) | `docs/team-firmware-changes` |
 | 2026-12-08 | T-15 tracker identity (F-002): alias in CMD 203/204, the tracker's own `#CAP:` and its `#CAP:R:` answer, with 26 native tests and source guards | `feat/tracker-identity` |
+| 2026-12-09 | Upstream `companion-v1.18.0` merged (base `d9296435` → `81dbae59`). Conflicts resolved in MyMesh.cpp (T-04 public channel hash kept), NodePrefs.h (T-11 `auto` block kept next to upstream's `custom`/`wifi`), SensorManager.h / EnvironmentSensorManager.h (TEAM `hasGpsUnit()` kept beside upstream's `isGPSDetected()`), ui-new/UITask.cpp (T-12 check moved into the new message callbacks, also added to `onChannelMessageRecv` in both UI variants; ui-orig's autonomous PIN check uses upstream's `hasConnection()` in place of the removed `_connected`, which git merged silently and only the Xiao build caught). T-11 tests moved to George. Merge watch walked for T-01–T-15; T-01's note corrected (the TEAM suffix keeps counting) | `chore/upstream-v1-18-0` |

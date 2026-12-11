@@ -105,7 +105,7 @@ static void _ftoa(float f, char *p, int *status)
       *p++ = '-';
   if (int_part == 0)
     *p++ = '0';
-  else 
+  else
   {
     ltoa(int_part, p, 10);
     while (*p)
