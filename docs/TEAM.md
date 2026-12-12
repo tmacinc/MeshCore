@@ -15,10 +15,10 @@ next upstream merge.
 | | |
 |---|---|
 | Upstream | [meshcore-dev/MeshCore](https://github.com/meshcore-dev/MeshCore) |
-| TEAM is based on | upstream release **`companion-v1.18.0`**, commit `81dbae59` (2026-10-15; merged on `chore/upstream-v1-18-0`; previously `companion-v1.17.1`, `d9296435`) |
+| TEAM is based on | upstream release **`companion-v1.19.0`**, commit `a2921870` (merged on `chore/upstream-v1-19-0`; previously `companion-v1.18.0`, `81dbae59`) |
 | `stock` branch | points exactly at that upstream commit, and only moves when TEAM takes a new upstream release |
 | `dev` / `main` | TEAM integration / TEAM releases |
-| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.18.0.6`. `TEAM_VERSION` is bumped only when `dev` is merged into `main`; see *Versioning* in [RELEASE.md](../RELEASE.md) |
+| TEAM firmware version | `FIRMWARE_VERSION` + `"." TEAM_VERSION` (`MyMesh.h`); currently `v1.19.0.6`. `TEAM_VERSION` is bumped only when `dev` is merged into `main`; see *Versioning* in [RELEASE.md](../RELEASE.md) |
 | Release notes | [RELEASE_NOTES.md](../RELEASE_NOTES.md): user-facing changes, under *unreleased* until the next release |
 
 Everything TEAM adds is exactly:
@@ -191,15 +191,15 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 
 ### T-09 · GPS fix tracking
 - **What:**
-  - `gps_has_fix` follows whether the GPS currently has a valid location: set in `loop()`, cleared when there's no fix or when GPS stops.
+  - `gps_has_fix` follows whether the GPS is on with a current valid location (`_location->isGpsOn() && _location->isValid()`): set in `loop()`, cleared when the fix is lost or GPS stops.
   - The fix is reported to the app as a telemetry switch next to the GPS position.
-  - `start_gps()` returns early if GPS is already running, so connecting a phone doesn't reset an existing fix.
+  - `start_gps()` returns early if GPS is already on (`_location->isGpsOn()`), so connecting a phone (the app re-sends `gps=1`) doesn't re-power and reset an existing fix.
   - `MyMesh::hasValidGpsFix()` gates the autonomous beacon.
 - **Where:** `src/helpers/sensors/EnvironmentSensorManager.h/.cpp` (`gps_has_fix`, `start_gps`, `stop_gps`, `loop`, `querySensors`), `MyMesh.cpp` `hasValidGpsFix`.
-- **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect). Upstream `companion-v1.18.0`: GPS detection at boot (`initBasicGPS`, behind `hasGpsUnit()`) now polls Serial1 for up to ~5 s instead of once after 1 s, for slow cold-start modules; and upstream added its own `isGPSDetected()` (default `false`). TEAM keeps `hasGpsUnit()` alongside it (default: a location provider exists), since the CMD 204 GPS check (T-06) and the source guards use it.
+- **History:** `0a8e31c0`, `361b898b`, `58900ac2` (**re-added after being lost in an upstream merge**), `8ca9884e` (fix kept on connect). Upstream `companion-v1.18.0`: GPS detection at boot (`initBasicGPS`, behind `hasGpsUnit()`) now polls Serial1 for up to ~5 s instead of once after 1 s, for slow cold-start modules; and upstream added its own `isGPSDetected()` (default `false`). TEAM keeps `hasGpsUnit()` alongside it (default: a location provider exists), since the CMD 204 GPS check (T-06) and the source guards use it. Upstream `companion-v1.19.0` moved GPS power into `LocationProvider` (`setGpsOn()`/`isGpsOn()`, an `NmeaGpsDriver` per board) and dropped the RAK branch of `loop()`; its `hasValidFix()` means "a fix was obtained at some point" and stays true after the fix is lost, so `gps_has_fix` follows `isValid()` instead, and TEAM's own `gps_active` flag was replaced by `isGpsOn()`. `setGpsOn(true)` always runs `begin()` + `reset()`, so the early return in `start_gps()` is still needed.
 - **App dependency:** the app falls back to phone GPS when the companion reports no fix. Firmware `v1.17.1.6` or later is needed for that (MeshCore-TEAM release notes).
 - **Tests:** source guards (George `tests/firmware/guards`) for every item in the merge watch below, plus the `gps_has_fix` member, `hasGpsUnit()` and `hasValidGpsFix()`. Each guard is proven to fail when its line is removed. The behaviour itself is checked on a device.
-- **Merge watch:** **high.** This was already lost once in a merge. Check all of: the `gps_has_fix` assignments in **both** `#if` branches of `loop()`, `stop_gps`, the `start_gps` guard, and the `addSwitch` in `querySensors`.
+- **Merge watch:** **high.** This was already lost once in a merge. Check all of: the `gps_has_fix` assignment in `loop()` (it must follow `isValid()`, not `hasValidFix()`), `stop_gps`, the `start_gps` guard, and the `addSwitch` in `querySensors`; and whether upstream's `setGpsOn(true)` starts skipping the re-power when already on.
 
 ### T-10 · Name change triggers a hard reset
 - **What:** when CMD_SET_ADVERT_NAME actually changes the name, the radio saves and hard-resets so the new BLE advertising name takes effect. On ESP32 it does a 1 ms deep sleep; other boards fall back to `reboot()`.
@@ -211,33 +211,35 @@ Tests marked *planned* will be added as the logic moves into small `team_*` file
 
 ### T-11 · Persistence of TEAM settings
 - **What:** `flood_max` and the autonomous settings are registered in `NodePrefs::structure()` so they survive reboots (`repeat.f_max`, `auto.{en,chan,int,dist,alias}`). `RepeatPrefs` and the new `AutonomousPrefs` get a parent pointer to reach those fields.
-- **Where:** `examples/companion_radio/NodePrefs.h`.
-- **History:** carried through upstream's move to `/prefs.json`.
-- **Tests:** **yes**: George `tests/firmware` `test_team_prefs` (round trip, defaults, and a prefs file from before `companion-v1.18.0`). They moved there from this repo's `test_companion_node_prefs` with the v1.18.0 merge: `NodePrefs` now needs `CommonRadioPrefs.cpp`, which drives the radio, so the repo's native env can't link it (upstream's own prefs test is `#if 0`). The George test stubs its two out-of-line methods.
-- **Merge watch:** upstream editing `NodePrefs.h`, especially un-commenting its own `f_max`; the `structure()` block order (`auto` sits after `comp`, before upstream's `custom`/`wifi`) and the constructor's member list.
+- **Where:** `src/helpers/CompanionNodePrefs.h` (was `examples/companion_radio/NodePrefs.h` before upstream `companion-v1.19.0`). It includes `../../examples/companion_radio/team_protocol.h` by relative path for `TEAM_AUTONOMOUS_ALIAS_MAX`, since no build puts `examples/companion_radio` on the include path.
+- **History:** carried through upstream's move to `/prefs.json`, and its move of the file to `src/helpers` in v1.19.0 (storage format unchanged).
+- **Tests:** **yes**: George `tests/firmware` `test_team_prefs` (round trip, defaults, and a prefs file from before `companion-v1.18.0`). They moved there from this repo's `test_companion_node_prefs` with the v1.18.0 merge: `NodePrefs` now needs `CommonRadioPrefs.cpp`, which drives the radio, so the repo's native env can't link it (upstream's own prefs test is `#if 0`). The George test stubs its two out-of-line methods. Upstream re-enabled this repo's `test_companion_node_prefs` in v1.19.0; it passes with the TEAM fields.
+- **Merge watch:** upstream editing `CompanionNodePrefs.h`, especially un-commenting its own `f_max`; the `structure()` block order (`auto` sits after `comp`, before upstream's `custom`/`wifi`) and the constructor's member list.
 
 ### T-12 · On-device UI
 - **What:**
   - The splash screen shows "MeshCore" / "Team Edition" / TEAM version / build date instead of the logo and website.
   - In autonomous mode, the home screen shows "AUTONOMOUS" (plus the BLE PIN when unpaired, so it can still be paired to switch the mode off), and message previews and haptics are suppressed.
-- **Where:** `examples/companion_radio/ui-new/UITask.cpp`, `ui-orig/UITask.cpp`. The preview suppression is the autonomous check at the top of `onMessageRecv` and `onChannelMessageRecv` in both variants.
-- **History:** `d2fb717a`. Upstream `companion-v1.18.0` replaced `newMsg()`/`msgRead()` with `onMessageRecv()`, `onChannelMessageRecv()` and `onQueueSizeChanged()`; the check moved into both message callbacks.
+- **Where:** `src/helpers/ui/companion-new/UITask.cpp`, `src/helpers/ui/companion-orig/UITask.cpp`, and the Heltec MeshPocket v2's own copy `variants/heltec_meshpocket_v2/ui-companion/UITask.cpp`. The preview suppression is the autonomous check at the top of `onMessageRecv` and `onChannelMessageRecv` in each. The TEAM version reaches the splash because companion `main.cpp` passes `TEAM_FIRMWARE_VERSION` to `ui_task.begin()`. `companion-tiny` has no TEAM changes.
+- **History:** `d2fb717a`. Upstream `companion-v1.18.0` replaced `newMsg()`/`msgRead()` with `onMessageRecv()`, `onChannelMessageRecv()` and `onQueueSizeChanged()`; the check moved into both message callbacks. Upstream `companion-v1.19.0` moved the UIs to `src/helpers/ui/companion-*`, passes the version, build date and BLE PIN in through `begin()` (the PIN is `_task->getBLEPin()` / `_ble_pin`, no longer `the_mesh.getBLEPin()`), and gave the MeshPocket v2 its own UI. Git applied TEAM's `ui-new` changes to the MeshPocket copy and left `companion-new` without them; they were re-applied to `companion-new` by hand, and kept on the MeshPocket (user, 2026-12-11).
 - **Tests:** none (display code; checked on device).
-- **Merge watch:** upstream UI refactors (both UI variants).
+- **Merge watch:** upstream UI refactors (all three files above); after a merge, grep each for `AUTONOMOUS` and `Team Edition`, since git can put TEAM's changes in the wrong copy.
 
 ### T-13 · Board and build changes
 | Change | Where | Why |
 |---|---|---|
 | **SEEED XIAO nRF52 GPS tracker** (`Xiao_nrf52_gps_fix` + companion BLE/USB + repeater envs): L76K GPS on D6/D7 with enable on D0, no I²C bus (`NO_I2C_BUS`), user button 30, buzzer 31, hold-to-wake 2 s, custom power tones | `variants/xiao_nrf52/*` | TEAM tracker hardware (`9b55f024`, `c3915c31`) |
 | `NO_I2C_BUS` skips the I²C scan / RTC probe (probing a missing bus hangs) | `EnvironmentSensorManager.cpp`, `xiao_nrf52/XiaoNrf52Board.cpp`, `target.cpp` | same |
-| `BUTTON_LONG_PRESS_TIME_MS` and buzzer start/stop songs overridable per variant | `ui-orig/Button.h`, `src/helpers/ui/buzzer.h` | same |
+| `BUTTON_LONG_PRESS_TIME_MS` and buzzer start/stop songs overridable per variant | `src/helpers/ui/companion-orig/Button.h`, `src/helpers/ui/buzzer.h` | same |
+| XIAO GPS build creates its GPS as `NmeaGpsDriver gps_driver(Serial1)` + `MicroNMEALocationProvider nmea(gps_driver, &rtc_clock)` (upstream v1.19.0 constructor), and its envs use `src/helpers/ui/companion-orig` | `variants/xiao_nrf52/target.cpp`, `platformio.ini` | same |
 | Station G2 / G3 use the 16 MB partition table | `variants/station_g2`, `station_g3_esp32` | Team Edition no longer fits the default 1.25 MB app slot (`d9a993e6`) |
 | `ststm32@19.7.1` pinned; `api/itoa.h` included when present | `platformio.ini`, `src/helpers/TxtDataHelpers.cpp` | wio-e5-mini build fix (`a83afdf2`) |
 | Heltec T114 `*_companion_radio_ble_debug` env; T-Beam SX1276 `*_ble_debug` env | variant `platformio.ini` | debug builds (`07329414`, `f525da01`, `61751fa9`) |
 
 - **Known issues (noticed, not changed):**
   - `heltec_t114/platformio.ini` turns `MESH_DEBUG=1` on in its regular (non-debug) environments.
-  - That file also removes upstream's `Heltec_t114_kiss_modem` environment.
+  - ~~That file also removes upstream's `Heltec_t114_kiss_modem` environment.~~ Restored with the v1.19.0 merge (kept beside the TEAM debug env).
+  - The screenless `Heltec_t114_without_display_companion_radio_ble` leaves out `ENV_INCLUDE_GPS`, so it can't be a tracker. Upstream's (still in v1.19.0); tracked as George B-025.
 - **Tests:** build checks of the TEAM environments (*planned*, part of the upstream-update procedure).
 - **Merge watch:** variant `platformio.ini` files are the most frequent conflict.
 
@@ -324,3 +326,4 @@ every upstream merge:
 | 2026-12-07 | Source guards for the inline hooks (T-08/T-09/T-10) and for MyMesh's calls into `team_*` (no firmware change) | `docs/team-firmware-changes` |
 | 2026-12-08 | T-15 tracker identity (F-002): alias in CMD 203/204, the tracker's own `#CAP:` and its `#CAP:R:` answer, with 26 native tests and source guards | `feat/tracker-identity` |
 | 2026-12-09 | Upstream `companion-v1.18.0` merged (base `d9296435` → `81dbae59`). Conflicts resolved in MyMesh.cpp (T-04 public channel hash kept), NodePrefs.h (T-11 `auto` block kept next to upstream's `custom`/`wifi`), SensorManager.h / EnvironmentSensorManager.h (TEAM `hasGpsUnit()` kept beside upstream's `isGPSDetected()`), ui-new/UITask.cpp (T-12 check moved into the new message callbacks, also added to `onChannelMessageRecv` in both UI variants; ui-orig's autonomous PIN check uses upstream's `hasConnection()` in place of the removed `_connected`, which git merged silently and only the Xiao build caught). T-11 tests moved to George. Merge watch walked for T-01–T-15; T-01's note corrected (the TEAM suffix keeps counting) | `chore/upstream-v1-18-0` |
+| 2026-12-11 | Upstream `companion-v1.19.0` merged (base `81dbae59` → `a2921870`, 301 commits). Conflicts resolved in MyMesh.cpp (upstream's `adc_multiplier` clamp kept beside the T-06 clamp and T-15 tracker start), EnvironmentSensorManager.h/.cpp (T-09 rebuilt on upstream's `LocationProvider::setGpsOn()`/`isGpsOn()`: `gps_has_fix` follows `isValid()` because `hasValidFix()` now keeps the last fix, `start_gps` guard on `isGpsOn()`, `gps_active` dropped), both UITask.cpp (T-12: upstream moved the UIs to `src/helpers/ui/companion-*` and passes the version through `begin()`; `main.cpp` passes `TEAM_FIRMWARE_VERSION`; TEAM's ui-new changes, which git had put in the MeshPocket v2 copy, re-applied to `companion-new` and kept on the MeshPocket; PIN via `_task->getBLEPin()`/`_ble_pin`), heltec_t114/platformio.ini (TEAM debug env moved to the new UI paths, upstream's `kiss_modem` env kept). Merged without conflict but fixed: `CompanionNodePrefs.h` (was NodePrefs.h) includes `team_protocol.h` by relative path; XIAO GPS envs use `companion-orig`, and its `target.cpp` the new `NmeaGpsDriver` constructor (only the XIAO build caught it). Source guard T-09 updated for the new code shape. Merge watch walked for T-01–T-15; app frames (SELF_INFO, DEVICE_INFO, contacts) byte-identical to stock | `chore/upstream-v1-19-0` |

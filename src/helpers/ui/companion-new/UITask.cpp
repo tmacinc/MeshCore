@@ -40,17 +40,17 @@
 class SplashScreen : public UIScreen {
   UITask* _task;
   unsigned long dismiss_after;
-  char _version_info[12];
+  char _version_info[20];  // TEAM: room for TEAM_FIRMWARE_VERSION (e.g. "v1.19.0.6")
   const char* _build_date;
 
 public:
   SplashScreen(UITask* task, const char* ver, const char* build_date) : _task(task) {
-    // strip off dash and commit hash by changing dash to null terminator
-    // e.g: v1.2.3-abcdef -> v1.2.3
+    // ver is TEAM_FIRMWARE_VERSION (companion main.cpp); strip any git commit suffix
+    // e.g: v1.19.0.6-abcdef -> v1.19.0.6
     const char *dash = strchr(ver, '-');
 
     int len = dash ? dash - ver : strlen(ver);
-    if (len >= sizeof(_version_info)) len = sizeof(_version_info) - 1;
+    if (len >= (int)sizeof(_version_info)) len = sizeof(_version_info) - 1;
     memcpy(_version_info, ver, len);
     _version_info[len] = 0;
 
@@ -60,27 +60,25 @@ public:
   }
 
   int render(DisplayDriver& display) override {
-    // meshcore logo
+    // Brand name - top line
     display.setColor(UIColor::corp_blue);
-    int logoWidth = 128;
-    display.drawXbm((display.width() - logoWidth) / 2, 3, meshcore_logo, logoWidth, 13);
+    display.setTextSize(2);
+    display.drawTextCentered(display.width()/2, 6, "MeshCore");
 
-    // meshcore website
-    const char* website = "https://meshcore.io";
+    // Sub-brand
     display.setColor(UIColor::primary_txt);
     display.setTextSize(1);
-    uint16_t websiteWidth = display.getTextWidth(website);
-    display.setCursor((display.width() - websiteWidth) / 2, 22);
-    display.print(website);
+    display.drawTextCentered(display.width()/2, 22, "Team Edition");
 
-    // version info
+    // Version
     display.setColor(UIColor::primary_txt);
-    display.setTextSize(1);
-    display.drawTextCentered(display.width()/2, 35, _version_info);
+    display.setTextSize(2);
+    display.drawTextCentered(display.width()/2, 32, _version_info);
 
+    // Build date
     display.setColor(UIColor::secondary_txt);
     display.setTextSize(1);
-    display.drawTextCentered(display.width()/2, 48, _build_date);
+    display.drawTextCentered(display.width()/2, 50, _build_date);
 
     return 1000;
   }
@@ -340,6 +338,23 @@ public:
     }
 
     if (_page == HomePage::FIRST) {
+      if (_node_prefs->autonomous_enabled) {
+        // TEAM (T-12): autonomous mode: show status indicator and suppress message count.
+        display.setColor(UIColor::corp_blue);
+        display.setTextSize(2);
+        display.drawTextCentered(display.width() / 2, 20, "AUTONOMOUS");
+
+        if (_task->hasConnection()) {
+          display.setColor(UIColor::primary_txt);
+          display.setTextSize(1);
+          display.drawTextCentered(display.width() / 2, 43, "< Connected >");
+        } else if (_task->getBLEPin() != 0) {
+          display.setColor(UIColor::warning_txt);
+          display.setTextSize(2);
+          sprintf(tmp, "Pin:%lu", (unsigned long)_task->getBLEPin());
+          display.drawTextCentered(display.width() / 2, 43, tmp);
+        }
+      } else {
       static constexpr uint32_t MIN_VALID_RTC_EPOCH = 1735689600UL; // 2025-01-01 00:00:00 UTC
       uint32_t raw_now = _rtc->getCurrentTime();
       bool rtc_valid = (raw_now >= MIN_VALID_RTC_EPOCH);
@@ -436,6 +451,7 @@ public:
           }
         }
       }
+      }  // TEAM (T-12): end of the non-autonomous home page
     } else if (_page == HomePage::RECENT) {
       display.setColor(UIColor::primary_txt);
       int y = 20;
@@ -944,6 +960,10 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
   // we only want to show text messages on display, not cli data
   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
 
+  // TEAM (T-12): in autonomous mode, suppress the message preview screen - the device is
+  // unattended and switching away from the status screen is not useful.
+  if (_node_prefs && _node_prefs->autonomous_enabled) return;
+
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, from.name, text);
   setCurrScreen(msg_preview);
@@ -967,6 +987,9 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 }
 
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
+  // TEAM (T-12): in autonomous mode, suppress the message preview screen (as for direct messages above).
+  if (_node_prefs && _node_prefs->autonomous_enabled) return;
+
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, channel_details.name, text);
   setCurrScreen(msg_preview);

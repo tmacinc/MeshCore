@@ -4,7 +4,7 @@
 #include <helpers/CommonRadioPrefs.h>
 #include <helpers/CommonGpsPrefs.h>
 #include <helpers/DynamicConfigSerializer.h>
-#include "team_protocol.h"  // TEAM_AUTONOMOUS_ALIAS_MAX
+#include "../../examples/companion_radio/team_protocol.h"  // TEAM_AUTONOMOUS_ALIAS_MAX (prefs moved to src/helpers in v1.19)
 
 #define TELEM_MODE_DENY            0
 #define TELEM_MODE_ALLOW_FLAGS     1     // use contact.flags
